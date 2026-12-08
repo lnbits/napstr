@@ -1,5 +1,5 @@
 {
-  description = "Napstr Tauri development shell";
+  description = "Napstr desktop app and Tauri development shell";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -14,6 +14,8 @@
         gst-libav
       ];
     in {
+      packages.${system}.default = pkgs.callPackage ./nix/package.nix { };
+
       devShells.${system}.default = pkgs.mkShell {
         packages = with pkgs; [
           nodejs_22
