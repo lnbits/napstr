@@ -46,6 +46,9 @@ cd "$APPDIR/usr"
 exec "$APPDIR/usr/bin/napstrfy" "$@"
 SH
 chmod 0755 "$app_dir/AppRun"
+# Extracted AppImage directories may be private to the build user.
+chmod -R a+rX "$app_dir"
+
 plugin="${TAURI_APPIMAGE_PLUGIN:-${XDG_CACHE_HOME:-$HOME/.cache}/tauri/linuxdeploy-plugin-appimage.AppImage}"
 test -x "$plugin"
 (

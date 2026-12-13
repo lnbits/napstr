@@ -1,21 +1,21 @@
 import { test, expect } from '@playwright/test';
 import { mockNative } from './helpers/native.mjs';
 
-test('first-run choice, custom endpoint, torrent result and download queue', async ({ page }) => {
+test('persistent search checkbox, custom endpoint, torrent result and download queue', async ({ page }) => {
   await mockNative(page, { app: 'napstr' });
   await page.addInitScript(() => {
     const native = window.__TAURI_INTERNALS__.invoke;
     const fileId = 'btih:' + 'a'.repeat(40);
-    let torrentsEnabled = JSON.parse(localStorage.getItem('test-torrents-enabled'));
+    let torrentsEnabled = JSON.parse(localStorage.getItem('test-torrents-enabled')) ?? true;
     let torrentEndpoint = 'https://apibay.org/q.php';
     let transfers = [];
     window.__TAURI_INTERNALS__.invoke = async (command, args = {}) => {
-      if (command === 'confirm_torrent_preference') {
+      if (command === 'set_torrents_enabled') {
         torrentsEnabled = args.enabled;
         localStorage.setItem('test-torrents-enabled', JSON.stringify(torrentsEnabled));
         return;
       }
-      if (command === 'save_settings') ({ torrentsEnabled, torrentEndpoint } = args.settings);
+      if (command === 'save_settings') ({ torrentEndpoint } = args.settings);
       if (command === 'get_snapshot' || command === 'save_settings') {
         const snapshot = await native(command, args);
         return { ...snapshot, transfers, settings: { ...snapshot.settings, torrentsEnabled, torrentEndpoint } };
@@ -34,20 +34,29 @@ test('first-run choice, custom endpoint, torrent result and download queue', asy
     };
   });
   await page.goto('http://127.0.0.1:15173');
-  const dialog = page.getByRole('dialog');
-  await expect(dialog.getByRole('checkbox')).toBeChecked();
-  await dialog.getByRole('checkbox').uncheck();
-  await dialog.getByRole('button', { name: 'OK' }).click();
-  await page.reload();
-  await expect(page.locator('.search-button')).toBeEnabled();
+  const checkbox = page.getByRole('checkbox', { name: '(inc torrents)', exact: true });
+  await expect(checkbox).toBeChecked();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page.locator('#search-query + label')).toContainText('(inc torrents)');
   await page.locator('#search-query').fill('fixture');
   await page.locator('.search-button').click();
-  await expect.poll(() => page.evaluate(() => window.lastTorrentEndpoint)).toBeUndefined();
+  await expect(page.locator('.search-results-table tr').filter({ hasText: 'Fixture album' })).toContainText('☠');
+  expect(await page.evaluate(() => window.lastTorrentEndpoint)).toBe('https://apibay.org/q.php');
+  await checkbox.uncheck();
+  await expect(page.locator('.search-results-table tr').filter({ hasText: 'Fixture album' })).toHaveCount(0);
+  await page.reload();
+  await expect(checkbox).not.toBeChecked();
+  await page.locator('#search-query').fill('fixture');
+  await page.locator('.search-button').click();
+  await expect(page.locator('.search-button')).toBeEnabled();
+  await expect(page.locator('.search-results-table tr').filter({ hasText: 'Fixture album' })).toHaveCount(0);
+  expect(await page.evaluate(() => window.lastTorrentEndpoint)).toBeUndefined();
   await page.locator('.tool-button').filter({ hasText: /Settings$/ }).click();
-  await page.getByRole('checkbox', { name: 'Search and download music torrents' }).check();
   await page.getByLabel('Torrent API endpoint').fill('https://mirror.example/q.php');
   await page.getByRole('button', { name: 'Apply', exact: true }).click();
   await page.locator('.tool-button').filter({ hasText: /Search$/ }).click();
+  await expect(checkbox).not.toBeChecked();
+  await checkbox.check();
   await page.locator('#search-query').fill('fixture');
   await page.locator('.search-button').click();
   const result = page.locator('.search-results-table tr').filter({ hasText: 'Fixture album' });

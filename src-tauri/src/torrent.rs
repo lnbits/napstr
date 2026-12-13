@@ -38,21 +38,22 @@ pub fn endpoint(value: &str) -> Result<reqwest::Url, String> {
     Ok(url)
 }
 
-pub fn save_preferences(db: &Connection, enabled: bool, value: &str) -> Result<(), String> {
+pub fn set_endpoint(db: &Connection, value: &str) -> Result<(), String> {
     let url = endpoint(value)?;
     db.execute(
         "UPDATE settings SET value=? WHERE key='torrent_endpoint'",
         [url.as_str()],
     )
     .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn set_enabled(db: &Connection, enabled: bool) -> Result<(), String> {
     db.execute(
         "UPDATE settings SET value=? WHERE key='torrents_enabled'",
         [enabled.to_string()],
     )
     .map_err(|e| e.to_string())?;
-    if !enabled {
-        db.execute("UPDATE network_downloads SET status='Cancelled',speed='—' WHERE source_pubkey='apibay' AND status!='Verified · Complete' AND status NOT LIKE 'Failed%'", []).map_err(|e| e.to_string())?;
-    }
     Ok(())
 }
 
@@ -571,6 +572,22 @@ mod tests {
             "status":status, "username":"Uploader", "size":"100", "seeders":"2" })
     }
 
+    #[test]
+    fn upgrades_enable_unset_preferences_and_preserve_an_opt_out() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("napstr.sqlite3");
+        let init = || crate::initialise_database(&path, tmp.path()).map_err(anyhow::Error::msg);
+        init()?;
+        let db = Connection::open(&path)?;
+        db.execute("UPDATE settings SET value='' WHERE key='torrents_enabled'", [])?;
+        init()?;
+        assert_eq!(get_setting(&db, "torrents_enabled").unwrap(), "true");
+        set_enabled(&db, false).map_err(anyhow::Error::msg)?;
+        init()?;
+        assert_eq!(get_setting(&db, "torrents_enabled").unwrap(), "false");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn configured_search_checks_trust_category_and_queue_permissions() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -578,10 +595,10 @@ mod tests {
         crate::initialise_database(&db_path, tmp.path()).map_err(anyhow::Error::msg)?;
         let service = TorrentService::new(db_path);
         let db = service.db()?;
-        assert!(service.search("fixture").await?.is_empty());
+        assert_eq!(get_setting(&db, "torrents_enabled").unwrap(), "true");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/q.php?key=test", listener.local_addr()?);
-        save_preferences(&db, true, &url).map_err(anyhow::Error::msg)?;
+        set_endpoint(&db, &url).map_err(anyhow::Error::msg)?;
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut input = vec![0; 2048];
@@ -631,10 +648,11 @@ mod tests {
             matches!(service.claim(false)?, QueueState::Claimed { request: claimed, .. } if claimed == request)
         );
         assert!(matches!(service.claim(false)?, QueueState::Empty));
-        save_preferences(&db, true, DEFAULT_ENDPOINT).map_err(anyhow::Error::msg)?;
+        set_endpoint(&db, DEFAULT_ENDPOINT).map_err(anyhow::Error::msg)?;
         assert!(service.enqueue(id).is_err());
-        save_preferences(&db, false, &url).map_err(anyhow::Error::msg)?;
-        assert!(!service.active(&request)?);
+        set_endpoint(&db, &url).map_err(anyhow::Error::msg)?;
+        set_enabled(&db, false).map_err(anyhow::Error::msg)?;
+        assert!(service.active(&request)?);
         assert!(service.enqueue(id).is_err());
         assert!(service.search("fixture").await?.is_empty());
         Ok(())

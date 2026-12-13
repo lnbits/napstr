@@ -174,6 +174,9 @@ find "$app_dir/usr/lib" -maxdepth 1 \
 
 install -m 0755 "$script_dir/appimage/AppRun" "$app_dir/AppRun"
 
+# Extracted AppImage directories may be private to the build user.
+chmod -R a+rX "$app_dir"
+
 repacked="$work_dir/$(basename "$output")"
 architecture="${ARCH:-$(uname -m)}"
 case "$architecture" in

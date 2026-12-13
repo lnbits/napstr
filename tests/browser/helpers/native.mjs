@@ -30,6 +30,7 @@ export async function mockNative(page, { app = 'napstrfy', nativeLocale = 'en-GB
           case 'network_status': return { connected: true, pubkey: 'c'.repeat(64), npub: 'npub1test', relayCount: 1, torRunning: true, torStarting: false, torProgress: 100, torError: '', error: '' };
           case 'network_browse': return { results: [track], cursor: null, totalAvailable: 1 };
           case 'network_search':
+          case 'search_torrents': return [];
           case 'search_catalog': return [track];
           case 'network_search_audiobooks': return [];
           case 'get_track_discussion_messages':

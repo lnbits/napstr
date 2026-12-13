@@ -65,7 +65,7 @@
 
   type NativeFile = { fileId: string; filename: string; path: string; folder: string; size: number; format: string; status: string; title: string; artist: string; album: string; mime: string; license: string; description: string; tags: string };
   type NativeTransfer = { id: number; fileId: string; filename: string; size: number; progress: number; status: string; speed: string; destination: string };
-  type NativeSettings = { torrentsEnabled?: boolean | null; torrentEndpoint?: string; napstrFolder: string; nostrRelays: string; displayName: string; profileAbout: string; profilePicture: string };
+  type NativeSettings = { torrentsEnabled?: boolean; torrentEndpoint?: string; napstrFolder: string; nostrRelays: string; displayName: string; profileAbout: string; profilePicture: string };
   type AudiobookChapter = { position: number; fileId: string; filename: string; title: string; format: string; mime: string; size: number };
   type Audiobook = { audiobookId: string; title: string; author: string; narrator: string; totalSize: number; chapters: AudiobookChapter[]; sources: SourceDetail[]; local: boolean; localFolder: string };
   type Snapshot = { files: NativeFile[]; audiobooks: Audiobook[]; transfers: NativeTransfer[]; settings: NativeSettings; indexedBytes: number; native: boolean };
@@ -123,25 +123,26 @@
   let clockNow = Date.now();
   let desktopRuntime = false;
   let nativeReady = false;
-  let torrentPrompt = false;
-  let torrentChoice = true;
-  let torrentEnabled = false;
+  let torrentEnabled = true;
   let torrentEndpoint = 'https://apibay.org/q.php';
-  let torrentPromptError = '';
   let torrentSaving = false;
 
-  function openTorrentPrompt(node: HTMLDialogElement) {
-    node.showModal();
-  }
-
-  async function confirmTorrentChoice() {
+  async function setTorrentEnabled(enabled: boolean) {
     torrentSaving = true;
     try {
-      await invoke('confirm_torrent_preference', { enabled: torrentChoice });
-      torrentPrompt = false;
-      torrentEnabled = torrentChoice;
-    } catch (error) { torrentPromptError = String(error); }
-    finally { torrentSaving = false; }
+      await invoke('set_torrents_enabled', { enabled });
+      torrentEnabled = enabled;
+      if (!enabled) {
+        results = results.filter((item) => !isTorrent(item.fileId));
+        resultPage = Math.min(resultPage, resultPageCount() - 1);
+        reconcileResultSelection();
+      }
+    } catch (error) {
+      torrentEnabled = !enabled;
+      activityMessage = msg("Could not save settings: {p0}", { p0: String(error) });
+    } finally {
+      torrentSaving = false;
+    }
   }
 
   function isTorrent(id: string) { return id.startsWith('btih:'); }
@@ -839,9 +840,7 @@
 
   function applySnapshot(snapshot: Snapshot) {
     nativeReady = snapshot.native;
-    torrentPrompt = snapshot.settings.torrentsEnabled === null;
-    torrentChoice = snapshot.settings.torrentsEnabled ?? true;
-    torrentEnabled = snapshot.settings.torrentsEnabled === true;
+    torrentEnabled = snapshot.settings.torrentsEnabled ?? true;
     torrentEndpoint = snapshot.settings.torrentEndpoint ?? 'https://apibay.org/q.php';
     indexedBytes = snapshot.indexedBytes;
     napstrFolder = snapshot.settings.napstrFolder;
@@ -2111,7 +2110,7 @@
   async function persistSettings() {
     if (!nativeReady) return;
     try {
-      applySnapshot(await invoke<Snapshot>('save_settings', { settings: { napstrFolder, nostrRelays, displayName, profileAbout, profilePicture, torrentsEnabled: torrentChoice, torrentEndpoint } }));
+      applySnapshot(await invoke<Snapshot>('save_settings', { settings: { napstrFolder, nostrRelays, displayName, profileAbout, profilePicture, torrentEndpoint } }));
       if (networkConnected) await invoke('publish_profile');
       activityMessage = networkConnected ? msg("Settings saved and profile published") : msg("Settings saved");
     } catch (error) { activityMessage = msg("Could not save settings: {p0}", { p0: String(error) }); }
@@ -2407,9 +2406,13 @@
           <form class="search-form" onsubmit={(e) => { e.preventDefault(); search(); }}>
             <label for="search-query">{$t("Search:")}</label>
             <input id="search-query" bind:value={query} placeholder={$t("punk, rock, jazz, audiobook")} />
+            <label class="include-torrents" title={$t("BitTorrent connects directly to peers and exposes your IP address.")}>
+              <input type="checkbox" bind:checked={torrentEnabled} disabled={!nativeReady || torrentSaving || searchAction !== null} onchange={(event) => void setTorrentEnabled(event.currentTarget.checked)} />
+              {$t("(inc torrents)")}
+            </label>
             <label for="format">{$t("File type:")}</label>
             <select id="format" bind:value={format} disabled={searchAction !== null} onchange={() => void search()}><option value="Audio only">{$t("Audio only")}</option><option value="Audiobooks">{$t("Audiobooks")}</option></select>
-            <button class="classic-button primary search-button" type="submit" disabled={searchAction !== null} aria-busy={searchAction === 'search'}>
+            <button class="classic-button primary search-button" type="submit" disabled={searchAction !== null || torrentSaving} aria-busy={searchAction === 'search'}>
               {#if searchAction === 'search'}<span class="search-spinner" aria-hidden="true"></span>{/if}
               {searchAction === 'search' ? $t("Searching") : $t("Search")}
             </button>
@@ -2668,7 +2671,7 @@
           <div class="panel-title"><span></span><b>{$t("Napstr Settings")}</b><span></span></div>
           <fieldset><legend>{$t("Language")}</legend><LanguageSelect /><small>{$t("Saved automatically on this device.")}</small></fieldset>
           <fieldset><legend>{$t("Network")}</legend><label><input type="checkbox" checked disabled /> {$t("Connect automatically at startup")}</label><label>{$t("Nostr relays")} <input bind:value={nostrRelays} /></label><label>Tor <input value={$t("Bundled, managed automatically")} readonly /></label></fieldset>
-          <fieldset><legend>{'BitTorrent'}</legend><label><input type="checkbox" bind:checked={torrentChoice} /> {$t("Search and download music torrents")}</label><label>{$t("Torrent API endpoint")} <input type="url" bind:value={torrentEndpoint} /></label></fieldset>
+          <fieldset><legend>{'BitTorrent'}</legend><label>{$t("Torrent API endpoint")} <input type="url" bind:value={torrentEndpoint} /></label></fieldset>
           <fieldset><legend>{$t("Files")}</legend><label>{$t("Downloads and shared audio")} <input value={napstrFolder} readonly /><button class="classic-button" onclick={chooseNapstrFolder}>{$t("Browse…")}</button></label><label>{$t("Transfer mode")} <select disabled><option>{$t("Whole file")}</option></select></label><label><input type="checkbox" checked disabled /> {$t("Downloaded audio is automatically shared")}</label><label><input type="checkbox" checked disabled /> {$t("Verify the complete file with SHA-256")}</label></fieldset>
           <div class="settings-actions"><button class="classic-button primary" onclick={persistSettings}>{$t("OK")}</button><button class="classic-button" onclick={refreshSnapshot}>{$t("Cancel")}</button><button class="classic-button" onclick={persistSettings}>{$t("Apply")}</button></div>
         </section>
@@ -2698,16 +2701,6 @@
 
     <footer class="statusbar"><span>{$t(activityMessage)}</span><span><i class:amber={!networkConnected} class="led"></i> Nostr {networkConnected ? $t("online") : $t("offline")}</span><span title={torError}>{$t("♜ Tor:")} {torRunning ? $t("ready") : torError ? $t("failed") : torStarting && torProgress > 0 ? `${torProgress}%` : $t("starting")}</span><span class="status-clock">{new Intl.DateTimeFormat($locale, { hour: '2-digit', minute: '2-digit' }).format(clockNow)}</span></footer>
   </section>
-
-  {#if torrentPrompt}
-    <dialog class="dialog torrent-consent" use:openTorrentPrompt oncancel={(event) => event.preventDefault()} aria-label={$t("Search and download music torrents")}>
-      <header class="titlebar"><b>{'BitTorrent'}</b></header>
-      <div class="about-dialog-body"><label><input type="checkbox" bind:checked={torrentChoice} /> {$t("Enable searching and downloading torrents from {endpoint}", { endpoint: torrentEndpoint })}</label>
-      <p>{$t("BitTorrent connects directly to peers and exposes your IP address.")}</p>
-      {#if torrentPromptError}<p role="alert">{torrentPromptError}</p>{/if}</div>
-      <div class="dialog-actions"><button class="classic-button primary" disabled={torrentSaving} onclick={confirmTorrentChoice}>{$t("OK")}</button></div>
-    </dialog>
-  {/if}
 
   {#if aboutOpen}
     <div class="modal-backdrop" role="presentation" onclick={() => (aboutOpen = false)}>

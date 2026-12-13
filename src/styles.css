@@ -116,8 +116,9 @@ button { color: #111; }
 .panel-title, .dock-title { display: flex; align-items: center; gap: 6px; height: 20px; text-align: center; font-family: Georgia, serif; }
 .panel-title > span, .dock-title > span { height: 5px; flex: 1; border-top: 1px solid #777; border-bottom: 1px solid white; }
 .panel-title b, .dock-title b { white-space: nowrap; }
-.search-form { display: grid; grid-template-columns: auto minmax(120px, 1fr) auto minmax(110px, 140px) auto auto; gap: 6px; align-items: center; padding: 4px 14px 2px 10px; }
+.search-form { display: grid; grid-template-columns: auto minmax(120px, 1fr) auto auto minmax(110px, 140px) auto auto; gap: 6px; align-items: center; padding: 4px 14px 2px 10px; }
 .search-form label { text-align: right; color: #333; }
+.search-form .include-torrents { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
 .search-form input::placeholder { color: #888; opacity: 1; }
 .search-form input:focus::placeholder { color: transparent; }
 input, select { min-width: 0; min-height: 24px; padding: 2px 5px; background: white; border: 2px solid; border-color: #555 white white #555; border-radius: 0; outline: none; }
@@ -250,7 +251,7 @@ body.resizing-transfer-pane, body.resizing-transfer-pane * { cursor: ns-resize !
   .release-button { min-width: 105px; padding-right: 4px; padding-left: 4px; gap: 3px; }
   .connection-box { min-width: 118px; padding: 5px 6px; }
   .help-button { min-width: 43px; }
-  .search-form { grid-template-columns: auto minmax(0, 1fr) auto auto; padding-right: 10px; }
+  .search-form { grid-template-columns: auto minmax(0, 1fr) auto auto auto; padding-right: 10px; }
   .search-form label[for="format"], .search-form select { display: none; }
   .split-content { grid-template-columns: minmax(0, 1.45fr) minmax(210px, .8fr); }
   .file-table .name-col { width: auto; }
@@ -359,6 +360,3 @@ html:lang(hi) .app-window, html:lang(bn) .app-window { line-height: 1.25; }
 .trollbox-log, .track-discussion-log { overflow-anchor: none; }
 
 .progress.torrent-progress span { background: repeating-linear-gradient(90deg, #8040bd 0 7px, #b97aea 7px 9px); border-color: #562684; }
-.torrent-consent { position: fixed; inset: 0; margin: auto; }
-.torrent-consent .about-dialog-body { padding: 16px; }
-.torrent-consent::backdrop { background: rgb(0 0 0 / 45%); }

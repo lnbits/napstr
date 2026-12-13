@@ -98,8 +98,8 @@ pub(crate) struct Transfer {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Settings {
-    #[serde(default)]
-    torrents_enabled: Option<bool>,
+    #[serde(skip_deserializing)]
+    torrents_enabled: bool,
     #[serde(default = "torrent::default_endpoint")]
     torrent_endpoint: String,
     napstr_folder: String,
@@ -282,7 +282,7 @@ fn initialise_database(path: &Path, app_data: &Path) -> Result<(), String> {
     let downloads = downloads_path.to_string_lossy().into_owned();
     for (key, value) in [
         ("shared_folder", downloads.clone()),
-        ("torrents_enabled", String::new()),
+        ("torrents_enabled", "true".to_string()),
         ("torrent_endpoint", torrent::default_endpoint()),
         ("nostr_relays", DEFAULT_NOSTR_RELAYS.to_string()),
         ("display_name", "napstr-user".to_string()),
@@ -300,6 +300,9 @@ fn initialise_database(path: &Path, app_data: &Path) -> Result<(), String> {
             )
             .map_err(|error| error.to_string())?;
     }
+    connection
+        .execute("UPDATE settings SET value='true' WHERE key='torrents_enabled' AND value=''", [])
+        .map_err(|error| error.to_string())?;
     connection
         .execute("DELETE FROM settings WHERE key='download_folder'", [])
         .map_err(|error| error.to_string())?;
@@ -358,7 +361,7 @@ fn get_setting(connection: &Connection, key: &str) -> Result<String, String> {
 
 fn load_settings(connection: &Connection) -> Result<Settings, String> {
     Ok(Settings {
-        torrents_enabled: get_setting(connection, "torrents_enabled")?.parse().ok(),
+        torrents_enabled: get_setting(connection, "torrents_enabled")? == "true",
         torrent_endpoint: get_setting(connection, "torrent_endpoint")?,
         napstr_folder: get_setting(connection, "shared_folder")?,
         nostr_relays: get_setting(connection, "nostr_relays")?,
@@ -1533,9 +1536,7 @@ async fn save_settings(
         // Folder changes belong to set_napstr_folder, which also updates the
         // watcher and index. An older settings snapshot must not undo them.
         let transaction = connection.unchecked_transaction().map_err(|e| e.to_string())?;
-        if let Some(enabled) = settings.torrents_enabled {
-            torrent::save_preferences(&transaction, enabled, &settings.torrent_endpoint)?;
-        }
+        torrent::set_endpoint(&transaction, &settings.torrent_endpoint)?;
         for (key, value) in [
             ("nostr_relays", settings.nostr_relays),
             ("display_name", settings.display_name),
@@ -2049,12 +2050,8 @@ async fn send_track_discussion_message(
 }
 
 #[tauri::command]
-fn confirm_torrent_preference(enabled: bool, state: State<'_, AppState>) -> Result<(), String> {
-    let connection = open_db(&state)?;
-    let endpoint = get_setting(&connection, "torrent_endpoint")?;
-    let tx = connection.unchecked_transaction().map_err(|e| e.to_string())?;
-    torrent::save_preferences(&tx, enabled, &endpoint)?;
-    tx.commit().map_err(|e| e.to_string())
+fn set_torrents_enabled(enabled: bool, state: State<'_, AppState>) -> Result<(), String> {
+    torrent::set_enabled(&open_db(&state)?, enabled)
 }
 
 #[tauri::command]
@@ -2310,7 +2307,7 @@ pub fn run() {
             get_track_discussion_messages,
             send_track_discussion_message,
             request_network_download,
-            confirm_torrent_preference,
+            set_torrents_enabled,
             search_torrents,
             mobile_status,
             create_mobile_pairing,
