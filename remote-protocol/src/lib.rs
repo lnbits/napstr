@@ -97,6 +97,9 @@ pub struct RemoteAudiobookSummary {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteTransfer {
+    /// First playable track when one torrent request imports one or more files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_track: Option<RemoteTrack>,
     pub id: String,
     pub file_id: String,
     pub filename: String,

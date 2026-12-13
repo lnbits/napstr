@@ -505,11 +505,34 @@ impl MobileService {
                 }
                 let (mut tracks, _, audiobook_chapter_ids) =
                     self.music_library(query, 0, MAX_PAGE_SIZE)?;
-                let remote = if stream_only {
-                    Vec::new()
+                let (remote, torrents) = if stream_only {
+                    (Vec::new(), Vec::new())
                 } else {
-                    self.network.search(query).await?
+                    let (remote, torrents) = tokio::join!(self.network.search(query), self.network.torrents.search(query));
+                    let torrents = torrents.unwrap_or_default();
+                    let remote = match remote {
+                        Err(_) if !torrents.is_empty() => Vec::new(),
+                        result => result?,
+                    };
+                    (remote, torrents)
                 };
+                let mut torrent_seeders = std::collections::HashMap::new();
+                for hit in torrents {
+                    torrent_seeders.insert(hit.file_id.clone(), hit.seeders as usize);
+                    tracks.push(RemoteTrack {
+                        file_id: hit.file_id,
+                        filename: hit.name.clone(),
+                        title: hit.name,
+                        artist: hit.uploader,
+                        album: String::new(),
+                        format: "BitTorrent".into(),
+                        mime: String::new(),
+                        size: hit.size,
+                        tags: String::new(),
+                        local: false,
+                        sources: Vec::new(),
+                    });
+                }
                 for result in remote {
                     if audiobook_chapter_ids.contains(&result.file_id)
                         || tracks.iter().any(|track| track.file_id == result.file_id)
@@ -537,11 +560,14 @@ impl MobileService {
                             .collect(),
                     });
                 }
+                let seeder_count = |track: &RemoteTrack| {
+                    torrent_seeders.get(&track.file_id).copied().unwrap_or(track.sources.len())
+                };
                 tracks.sort_by(|left, right| {
                     right
                         .local
                         .cmp(&left.local)
-                        .then_with(|| right.sources.len().cmp(&left.sources.len()))
+                        .then_with(|| seeder_count(right).cmp(&seeder_count(left)))
                         .then_with(|| left.filename.cmp(&right.filename))
                 });
                 tracks.truncate(MAX_PAGE_SIZE);
@@ -1088,9 +1114,14 @@ fn secure_audio_path(db_path: &Path, file_id: &str) -> Result<PathBuf, String> {
 }
 
 fn load_remote_transfers(db_path: &Path) -> Result<Vec<RemoteTransfer>, String> {
-    Ok(load_transfers(&open_connection(db_path)?)?
+    let db = open_connection(db_path)?;
+    Ok(load_transfers(&db)?
         .into_iter()
         .map(|transfer| RemoteTransfer {
+            completed_track: if transfer.file_id.starts_with("btih:") && transfer.status == "Verified · Complete" {
+                db.query_row("SELECT file_id FROM files WHERE path=?", [&transfer.destination], |r| r.get::<_, String>(0))
+                    .ok().and_then(|id| local_track(db_path, &id).ok())
+            } else { None },
             id: transfer.id.to_string(),
             file_id: transfer.file_id,
             filename: transfer.filename,

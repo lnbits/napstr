@@ -35,7 +35,7 @@ const PUBLIC_CHAT_PAGE_SIZE: usize = 100;
 const LIVE_NOSTR_EVENT_LIMIT: usize = 35_000;
 const MAX_SEEDER_CANDIDATES: usize = 3;
 const DOWNLOAD_QUEUED: &str = "Queued";
-const MAX_ACTIVE_DOWNLOADS: usize = 2;
+pub(crate) const MAX_ACTIVE_DOWNLOADS: usize = 2;
 pub(crate) const DOWNLOAD_WAITING_FALLBACK: &str = "Waiting for another seeder";
 const DOWNLOAD_REQUESTED: &str = "Requesting Tor seeders";
 const DOWNLOAD_RESTART_PENDING: &str = "Waiting to restart after reconnect";
@@ -595,6 +595,7 @@ struct AvailabilitySnapshot {
 }
 
 pub struct NetworkService {
+    pub torrents: Arc<crate::torrent::TorrentService>,
     db_path: PathBuf,
     transfers: Arc<TransferService>,
     app_handle: tauri::AppHandle,
@@ -627,6 +628,7 @@ impl NetworkService {
         app_handle: tauri::AppHandle,
     ) -> Arc<Self> {
         Arc::new(Self {
+            torrents: Arc::new(crate::torrent::TorrentService::new(db_path.clone())),
             db_path,
             transfers,
             app_handle,
@@ -2536,6 +2538,11 @@ impl NetworkService {
         source_pubkeys: Vec<String>,
         destination_folder: Option<String>,
     ) -> Result<String, String> {
+        if file_id.starts_with("btih:") {
+            let request = self.torrents.enqueue(&file_id).map_err(|error| error.to_string())?;
+            let _ = self.app_handle.emit(TRANSFERS_CHANGED_EVENT, ());
+            return Ok(request);
+        }
         if self.client.read().await.is_none() {
             return Err("Nostr is not connected".into());
         }
@@ -3199,7 +3206,7 @@ pub fn queue_interrupted_downloads(connection: &Connection) -> Result<(), String
         let mut statement = transaction
             .prepare(
                 "SELECT request_id,source_pubkey FROM network_downloads
-             WHERE status != 'Verified · Complete' AND status != 'Cancelled'
+             WHERE source_pubkey != 'apibay' AND status != 'Verified · Complete' AND status != 'Cancelled'
                AND status NOT LIKE 'Failed%' AND status NOT LIKE 'Refused%'
                AND status NOT LIKE 'All seeders refused%' ORDER BY rowid",
             )
@@ -3369,7 +3376,7 @@ pub(crate) fn download_accepts_offers(status: &str) -> bool {
 
 // Count songs, including connection setup and paused transfers, rather than
 // individual seeder connections. Queued songs do not request expiring offers.
-fn active_download_count(connection: &Connection) -> Result<usize, String> {
+pub(crate) fn active_download_count(connection: &Connection) -> Result<usize, String> {
     connection.query_row(
         "SELECT COUNT(*) FROM network_downloads WHERE status NOT IN (?1,?2,'Verified · Complete','Cancelled')
          AND status NOT LIKE 'Failed%' AND status NOT LIKE 'Refused%' AND status NOT LIKE 'All seeders refused%'",
@@ -3382,7 +3389,7 @@ fn pending_downloads(connection: &Connection) -> Result<Vec<(String, String, boo
         return Ok(Vec::new());
     }
     let mut statement = connection.prepare(
-        "SELECT request_id,file_id,status=?1 FROM network_downloads WHERE status IN (?1,?2) ORDER BY rowid"
+        "SELECT request_id,file_id,status=?1 FROM network_downloads WHERE source_pubkey != 'apibay' AND status IN (?1,?2) ORDER BY rowid"
     ).map_err(|error| error.to_string())?;
     let rows = statement
         .query_map(params![DOWNLOAD_RESTART_PENDING, DOWNLOAD_QUEUED], |row| {

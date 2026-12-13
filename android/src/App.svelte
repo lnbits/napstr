@@ -653,7 +653,7 @@
   async function refreshTrackAvailability(candidates: RemoteTrack[]) {
     const viewVersion = musicViewVersion;
     const endpointId = status.endpointId;
-    const ids = [...new Set(candidates.filter((track) => !track.local).map((track) => track.fileId))];
+    const ids = [...new Set(candidates.filter((track) => !track.local && !track.fileId.startsWith('btih:')).map((track) => track.fileId))];
     const available = new Set<string>();
     for (let offset = 0; offset < ids.length; offset += 200) {
       const batch = ids.slice(offset, offset + 200);
@@ -716,7 +716,7 @@
         sourcePubkeys: track.sources.map((source) => source.pubkey),
         destinationFolder
       });
-      notice = msg("Napstr is downloading {p0} over Tor", { p0: title(track) });
+      notice = track.fileId.startsWith('btih:') ? msg("Downloading…") : msg("Napstr is downloading {p0} over Tor", { p0: title(track) });
       await refreshTransfers();
     } catch (nextError) {
       // Close the race where the host finished between our check and request.
@@ -733,6 +733,10 @@
       for (const fileId of [...pending]) {
         const [pendingFileId, pendingFilename] = fileId;
         const transfer = transfers.find((item) => item.fileId === pendingFileId);
+        if (pendingFileId.startsWith('btih:') && !transfer) {
+          clearPendingDownload(pendingFileId);
+          continue;
+        }
         if (transfer && /failed|cancel/i.test(transfer.status)) {
           const next = new Map(pending);
           next.delete(pendingFileId);
@@ -748,7 +752,10 @@
           ?? selectedAudiobook?.chapters.find((item) => item.fileId === pendingFileId);
         const audiobookId = pendingAudiobooks.get(pendingFileId);
         let local: RemoteTrack | undefined;
-        if (audiobookId) {
+        if (pendingFileId.startsWith('btih:')) {
+          local = transfer?.completedTrack;
+          if (!local) { clearPendingDownload(pendingFileId); continue; }
+        } else if (audiobookId) {
           const refreshed = await invoke<RemoteAudiobook>('remote_audiobook', { audiobookId });
           local = refreshed.chapters.find((item) => item.fileId === pendingFileId && item.local);
           if (selectedAudiobook?.audiobookId === audiobookId) selectedAudiobook = refreshed;
@@ -763,6 +770,9 @@
           }
         }
         if (!local) continue;
+        if (local.fileId !== pendingFileId && tracks.some((item) => item.fileId === pendingFileId)) {
+          tracks = tracks.filter((item) => item.fileId !== local.fileId);
+        }
         tracks = tracks.map((item) => item.fileId === pendingFileId ? local : item);
         if (selectedAudiobook) selectedAudiobook = {
           ...selectedAudiobook,
@@ -1378,9 +1388,9 @@
             <button class="track-open" disabled={status.streamOnly && !track.local} onclick={() => activateTrack(track)}>
               <TrackArtwork {track} />
               <span class="track-copy">
-                <strong>{title(track)}</strong>
+                <strong>{track.fileId.startsWith('btih:') ? '☠ ' : ''}{title(track)}</strong>
                 <small>{artist(track)}{track.album ? ` · ${track.album}` : ''}</small>
-                <span class="track-meta">{readableSize(track.size)}{#if !track.local} · {track.sources.length} {track.sources.length === 1 ? $t("seeder") : $t("seeders")}{/if}</span>
+                <span class="track-meta">{readableSize(track.size)}{#if track.fileId.startsWith('btih:')} · {'BitTorrent'}{:else if !track.local} · {track.sources.length} {track.sources.length === 1 ? $t("seeder") : $t("seeders")}{/if}</span>
               </span>
               <span class="track-action">{pending.has(track.fileId) ? '···' : track.local ? '⋮' : status.streamOnly ? $t("Unavailable") : '⇩'}</span>
             </button>

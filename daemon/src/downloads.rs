@@ -115,6 +115,7 @@ impl Downloads {
             .map_err(|_| "Download queue lock failed")?
             .values()
             .map(|job| RemoteTransfer {
+                completed_track: None,
                 id: job.id.clone(),
                 file_id: job.track.file_id.clone(),
                 filename: job.track.filename.clone(),

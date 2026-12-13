@@ -357,3 +357,8 @@ html:lang(hi) .app-window, html:lang(bn) .app-window { line-height: 1.25; }
 
 /* Chat history restores its visible message explicitly when prepending a page. */
 .trollbox-log, .track-discussion-log { overflow-anchor: none; }
+
+.progress.torrent-progress span { background: repeating-linear-gradient(90deg, #8040bd 0 7px, #b97aea 7px 9px); border-color: #562684; }
+.torrent-consent { position: fixed; inset: 0; margin: auto; }
+.torrent-consent .about-dialog-body { padding: 16px; }
+.torrent-consent::backdrop { background: rgb(0 0 0 / 45%); }

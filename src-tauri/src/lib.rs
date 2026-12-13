@@ -24,6 +24,7 @@ mod player;
 mod protocol;
 mod tor;
 mod transfer;
+mod torrent;
 
 const HASH_BUFFER_SIZE: usize = 256 * 1024;
 const MAX_INDEX_ERRORS: usize = 100;
@@ -97,6 +98,10 @@ pub(crate) struct Transfer {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Settings {
+    #[serde(default)]
+    torrents_enabled: Option<bool>,
+    #[serde(default = "torrent::default_endpoint")]
+    torrent_endpoint: String,
     napstr_folder: String,
     nostr_relays: String,
     display_name: String,
@@ -277,6 +282,8 @@ fn initialise_database(path: &Path, app_data: &Path) -> Result<(), String> {
     let downloads = downloads_path.to_string_lossy().into_owned();
     for (key, value) in [
         ("shared_folder", downloads.clone()),
+        ("torrents_enabled", String::new()),
+        ("torrent_endpoint", torrent::default_endpoint()),
         ("nostr_relays", DEFAULT_NOSTR_RELAYS.to_string()),
         ("display_name", "napstr-user".to_string()),
         (
@@ -303,6 +310,7 @@ fn initialise_database(path: &Path, app_data: &Path) -> Result<(), String> {
         )
         .map_err(|error| error.to_string())?;
     let shared_folder = get_setting(&connection, "shared_folder")?;
+    torrent::recover(&connection, Path::new(&shared_folder)).map_err(|e| e.to_string())?;
     fs::create_dir_all(Path::new(&shared_folder).join("Audiobooks"))
         .map_err(|error| format!("could not create the Audiobooks folder: {error}"))?;
     let migrated_relays = connection
@@ -350,6 +358,8 @@ fn get_setting(connection: &Connection, key: &str) -> Result<String, String> {
 
 fn load_settings(connection: &Connection) -> Result<Settings, String> {
     Ok(Settings {
+        torrents_enabled: get_setting(connection, "torrents_enabled")?.parse().ok(),
+        torrent_endpoint: get_setting(connection, "torrent_endpoint")?,
         napstr_folder: get_setting(connection, "shared_folder")?,
         nostr_relays: get_setting(connection, "nostr_relays")?,
         display_name: get_setting(connection, "display_name")?,
@@ -1074,6 +1084,7 @@ fn index_path_with_progress(
     for entry in WalkDir::new(folder)
         .follow_links(false)
         .into_iter()
+        .filter_entry(|entry| !torrent::staging_name(entry.file_name()))
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_file() && supported_audio_path(entry.path()))
     {
@@ -1293,7 +1304,10 @@ fn start_folder_watcher(
         .spawn(move || {
             while let Ok(event) = event_rx.recv() {
                 let Ok(event) = event else { continue };
-                if matches!(event.kind, EventKind::Access(_)) {
+                let staging_event = !event.paths.is_empty() && event.paths.iter().all(|path| {
+                    path.components().any(|part| torrent::staging_name(part.as_os_str()))
+                });
+                if matches!(event.kind, EventKind::Access(_)) || staging_event {
                     continue;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(750));
@@ -1518,19 +1532,24 @@ async fn save_settings(
             || get_setting(&connection, "profile_picture")? != settings.profile_picture;
         // Folder changes belong to set_napstr_folder, which also updates the
         // watcher and index. An older settings snapshot must not undo them.
+        let transaction = connection.unchecked_transaction().map_err(|e| e.to_string())?;
+        if let Some(enabled) = settings.torrents_enabled {
+            torrent::save_preferences(&transaction, enabled, &settings.torrent_endpoint)?;
+        }
         for (key, value) in [
             ("nostr_relays", settings.nostr_relays),
             ("display_name", settings.display_name),
             ("profile_about", settings.profile_about),
             ("profile_picture", settings.profile_picture),
         ] {
-            connection
+            transaction
                 .execute(
                     "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
                     params![key, value],
                 )
                 .map_err(|error| error.to_string())?;
         }
+        transaction.commit().map_err(|e| e.to_string())?;
         if profile_changed {
             connection
                 .execute(
@@ -2030,6 +2049,20 @@ async fn send_track_discussion_message(
 }
 
 #[tauri::command]
+fn confirm_torrent_preference(enabled: bool, state: State<'_, AppState>) -> Result<(), String> {
+    let connection = open_db(&state)?;
+    let endpoint = get_setting(&connection, "torrent_endpoint")?;
+    let tx = connection.unchecked_transaction().map_err(|e| e.to_string())?;
+    torrent::save_preferences(&tx, enabled, &endpoint)?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn search_torrents(query: String, state: State<'_, AppState>) -> Result<Vec<torrent::Hit>, String> {
+    state.network.torrents.search(&query).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn request_network_download(
     file_id: String,
     source_pubkeys: Vec<String>,
@@ -2142,6 +2175,7 @@ async fn close_window(window: tauri::Window, state: State<'_, AppState>) -> Resu
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let shutdown_services = Arc::new(Mutex::new(None::<ShutdownServices>));
     let setup_shutdown_services = shutdown_services.clone();
     let app = tauri::Builder::default()
@@ -2162,6 +2196,7 @@ pub fn run() {
             let transfers = Arc::new(transfer::TransferService::new(db_path.clone(), tor.clone()));
             let network =
                 network::NetworkService::new(db_path.clone(), transfers, app.handle().clone());
+            tauri::async_runtime::spawn(network.torrents.clone().dispatch(network.clone()));
             let mobile =
                 mobile::MobileService::new(db_path.clone(), app_data.clone(), network.clone())?;
             let scan_lock = Arc::new(Mutex::new(()));
@@ -2275,6 +2310,8 @@ pub fn run() {
             get_track_discussion_messages,
             send_track_discussion_message,
             request_network_download,
+            confirm_torrent_preference,
+            search_torrents,
             mobile_status,
             create_mobile_pairing,
             revoke_mobile_device,

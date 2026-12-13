@@ -18,6 +18,11 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+anyhow = "1"
+librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+tempfile = "3"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tauri-plugin-os = "2"
 tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-dialog = { version = "2", default-features = false, features = ["xdg-portal"] }

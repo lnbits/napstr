@@ -80,11 +80,13 @@ Open Anyway** after the first blocked launch.
 - On first launch, Napstr creates a Nostr identity and securely stores its private key using your operating system's credential store.
 - Nostr publishes the searchable catalogue, live seeders, NIP-C7 trollbox, and per-track discussions; NIP-17 handles private download negotiation.
 - Click a user name in seeder lists, profiles, or chat to browse that user's currently shared tracks in Search. Clear the name and search again to return to normal song searches. Exact names already discovered by Napstr and full public keys (`npub` or hex) can also be searched; duplicate names offer a choice of public keys.
-- A bundled Tor process carries transfers without a direct-IP fallback.
+- A bundled Tor process carries downloads from Napstr peers.
+- The first launch of a torrent-capable version asks whether to include music torrents in searches. Settings lets you change this choice and the API Bay-compatible search endpoint. Results marked ☠ come from Trusted or VIP uploaders in the Music and FLAC categories. The purple queue bar tracks the desktop’s BitTorrent download. Napstr verifies and shares each supported audio file in the configured music folder.
+- Torrent searches go directly to the configured endpoint, and BitTorrent peers can see the desktop’s IP address. A full-access Napstrfy pairing can request these downloads over Iroh.
 - The optional Napstrfy companion pairs by one-use QR and reaches the running desktop over encrypted Iroh.
 - The Napstrfy page has separate full-access and read-only QR codes. Read-only phones can play and cache the local catalogue for offline listening, but cannot request downloads on the host; see [pairing details](android/README.md#build-and-install-a-debug-apk).
 - One recursively watched folder contains both downloads and shared audio.
 - Napstr uses or creates a non-destructive `Audiobooks` drop zone: each child folder becomes an ordered book and each loose audio file becomes a one-file book. Existing contents are never replaced.
 - Files are audio-validated and identified by SHA-256. Downloads use a responsive seeder, verify the complete hash, and are available in the built-in player.
 
-Profiles and catalogue metadata are public. Requests, transfer credentials, file contents, and peer IP addresses are not published. Tor use may still be visible to an ISP.
+Profiles and catalogue metadata are public. Napstr keeps peer download requests and transfer credentials private on Nostr. Tor use may still be visible to an ISP.

@@ -77,4 +77,4 @@ export type PodcastDownload = {
   status: string;
   ready: boolean;
 };
-export type RemoteTransfer = { id: string; fileId: string; filename: string; size: number; progress: number; status: string; speed: string };
+export type RemoteTransfer = { completedTrack?: RemoteTrack; id: string; fileId: string; filename: string; size: number; progress: number; status: string; speed: string };
