@@ -9,23 +9,30 @@ test('persistent search checkbox, custom endpoint, torrent result and download q
     let torrentsEnabled = JSON.parse(localStorage.getItem('test-torrents-enabled')) ?? true;
     let torrentEndpoint = 'https://apibay.org/q.php';
     let transfers = [];
+    let torrentSeeding = true;
     window.__TAURI_INTERNALS__.invoke = async (command, args = {}) => {
       if (command === 'set_torrents_enabled') {
         torrentsEnabled = args.enabled;
         localStorage.setItem('test-torrents-enabled', JSON.stringify(torrentsEnabled));
         return;
       }
-      if (command === 'save_settings') ({ torrentEndpoint } = args.settings);
+      if (command === 'save_settings') ({ torrentEndpoint, torrentSeeding } = args.settings);
       if (command === 'get_snapshot' || command === 'save_settings') {
         const snapshot = await native(command, args);
-        return { ...snapshot, transfers, settings: { ...snapshot.settings, torrentsEnabled, torrentEndpoint } };
+        return { ...snapshot, transfers, settings: { ...snapshot.settings, torrentsEnabled, torrentEndpoint, torrentSeeding } };
       }
       if (command === 'search_torrents') {
         window.lastTorrentEndpoint = torrentEndpoint;
         return [{ fileId, name: 'Fixture album', size: 1024, seeders: 9, uploader: 'Music' }];
       }
-      if (command === 'request_network_download' && args.fileId === fileId) {
-        transfers = [{ id: -1, fileId, filename: 'Fixture album', size: 1024, progress: 45, status: 'Downloading via BitTorrent', speed: '1 MiB/s', destination: '' }];
+      if (command === 'torrent_tracks') window.previewRequests = (window.previewRequests ?? 0) + 1;
+      if (command === 'torrent_tracks') return [
+        { index: 1, path: 'Disc 1/First.flac', size: 512, localId: null },
+        { index: 3, path: 'Disc 2/Second.flac', size: 512, localId: null }
+      ];
+      if (command === 'request_network_download' && args.fileId.startsWith(fileId)) {
+        window.requestedTorrent = args.fileId;
+        transfers = [{ id: -1, fileId: args.fileId, filename: 'Second.flac', size: 1024, progress: 0, status: 'Finding torrent peers', speed: 'Connecting… 3/13', destination: '' }];
         return 'request';
       }
       if (command === 'get_transfers') return transfers;
@@ -52,8 +59,10 @@ test('persistent search checkbox, custom endpoint, torrent result and download q
   await expect(page.locator('.search-results-table tr').filter({ hasText: 'Fixture album' })).toHaveCount(0);
   expect(await page.evaluate(() => window.lastTorrentEndpoint)).toBeUndefined();
   await page.locator('.tool-button').filter({ hasText: /Settings$/ }).click();
-  await page.getByLabel('Torrent API endpoint').fill('https://mirror.example/q.php');
-  await page.getByRole('button', { name: 'Apply', exact: true }).click();
+  await expect(page.getByLabel('Seed completed torrents while they are in the download queue')).toBeChecked();
+  await page.getByLabel('Seed completed torrents while they are in the download queue').uncheck();
+  await page.getByLabel('Torrent search API URL').fill('https://mirror.example/q.php');
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
   await page.locator('.tool-button').filter({ hasText: /Search$/ }).click();
   await expect(checkbox).not.toBeChecked();
   await checkbox.check();
@@ -62,10 +71,17 @@ test('persistent search checkbox, custom endpoint, torrent result and download q
   const result = page.locator('.search-results-table tr').filter({ hasText: 'Fixture album' });
   await expect(result).toContainText('☠');
   expect(await page.evaluate(() => window.lastTorrentEndpoint)).toBe('https://mirror.example/q.php');
+  expect(await page.evaluate(() => window.previewRequests ?? 0)).toBe(0);
   await result.click();
-  await page.getByRole('button', { name: '⇩ Download', exact: true }).click();
+  await expect(page.getByRole('button', { name: '⇩ Download album' })).toBeEnabled();
+  await expect(page.locator('.album-track')).toHaveCount(2);
+  await page.locator('.album-track').filter({hasText:'Second.flac'}).getByRole('button').click();
+  expect(await page.evaluate(() => window.requestedTorrent)).toBe('btih:' + 'a'.repeat(40) + '/3');
   await page.locator('.tool-button').filter({ hasText: /Downloads$/ }).click();
-  await expect(page.locator('.download-table .progress.torrent-progress')).toHaveText('45%');
+  await expect(page.locator('.download-table .progress.torrent-progress')).toHaveText('0%');
+  await expect(page.locator('.download-table')).toContainText('Connecting… 3/13');
+  await page.locator('.tool-button').filter({ hasText: /Settings$/ }).click();
+  await expect(page.getByLabel('Seed completed torrents while they are in the download queue')).not.toBeChecked();
 });
 
 test('Napstrfy requests a host torrent and receives its playable library track', async ({ page }) => {
@@ -98,4 +114,69 @@ test('Napstrfy requests a host torrent and receives its playable library track',
     fileId: 'btih:' + 'b'.repeat(40), sourcePubkeys: [], destinationFolder: null
   });
   await expect(page.locator('.track-row:not(.remote) strong').filter({ hasText: 'First track' })).toBeVisible();
+});
+
+test('VPN loss disables torrent search and reconnect restores the saved choice', async ({ page }) => {
+  await mockNative(page, { app: 'napstr' });
+  await page.addInitScript(() => {
+    window.vpn = false;
+    const native = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = (cmd, args) => cmd === 'torrent_network_available' ? window.vpn : native(cmd, args);
+  });
+  await page.goto('http://127.0.0.1:15173');
+  const checkbox = page.getByRole('checkbox', { name: '(inc torrents)', exact: true });
+  await expect(checkbox).toBeDisabled();
+  await expect(checkbox).not.toBeChecked();
+  await page.locator('#search-query').fill('album');
+  await page.locator('.search-button').click();
+  expect(await page.evaluate(() => window.calls.some(call => call.cmd === 'search_torrents'))).toBe(false);
+  await page.evaluate(() => { window.vpn = true; });
+  await expect(checkbox).toBeEnabled();
+  await expect(checkbox).toBeChecked();
+  await checkbox.uncheck();
+  await page.evaluate(() => { window.vpn = false; });
+  await expect(checkbox).toBeDisabled();
+  await page.evaluate(() => { window.vpn = true; });
+  await expect(checkbox).toBeEnabled();
+  await expect(checkbox).not.toBeChecked();
+});
+
+test('VPN bypass takes effect on save, survives restart, and can be turned off', async ({ page }) => {
+  await mockNative(page, { app: 'napstr' });
+  await page.addInitScript(() => {
+    const native = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      if (command === 'save_settings') localStorage.setItem('bypass', JSON.stringify(args.settings.torrentBypassVpn));
+      const bypass = localStorage.getItem('bypass') === 'true';
+      if (command === 'torrent_network_available') return bypass;
+      const response = await native(command, args);
+      if (command === 'get_snapshot' || command === 'save_settings') response.settings.torrentBypassVpn = bypass;
+      return response;
+    };
+  });
+
+  await page.goto('http://127.0.0.1:15173');
+  const include = page.getByLabel('(inc torrents)', { exact: true });
+  const bypass = page.getByLabel('Bypass VPN check', { exact: true });
+  const settings = page.locator('.tool-button').filter({ hasText: /Settings$/ });
+  const search = page.locator('.tool-button').filter({ hasText: /Search$/ });
+  const save = page.getByRole('button', { name: 'Save changes' });
+  await expect(include).toBeDisabled();
+  await settings.click();
+  await expect(bypass).not.toBeChecked();
+  await bypass.check();
+  await page.getByRole('button', { name: 'Discard changes' }).click();
+  await expect(bypass).not.toBeChecked();
+  await bypass.check();
+  await save.click();
+  await search.click();
+  await expect(include).toBeChecked();
+  await page.reload();
+  await expect(include).toBeEnabled();
+  await settings.click();
+  await expect(bypass).toBeChecked();
+  await bypass.uncheck();
+  await save.click();
+  await search.click();
+  await expect(include).toBeDisabled();
 });

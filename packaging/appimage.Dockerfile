@@ -17,6 +17,7 @@ COPY --from=rust /usr/local/rustup/ /usr/local/rustup/
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
     build-essential \
+    cmake \
     ca-certificates \
     curl \
     file \

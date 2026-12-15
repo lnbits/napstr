@@ -1,0 +1,12 @@
+[package]
+name = "napstr-rasterbar"
+version = "0.1.0"
+edition = "2021"
+publish = false
+links = "napstr_rasterbar"
+
+[dependencies]
+anyhow = "1"
+
+[build-dependencies]
+cmake = "0.1"

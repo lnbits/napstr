@@ -1,10 +1,8 @@
 use crate::{audio, get_setting, hash_file, network, open_connection, supported_audio_path};
 use anyhow::{anyhow, ensure, Context, Result};
-use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, Session, SessionOptions,
-};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
 use std::{
     collections::{HashSet, VecDeque},
     fs,
@@ -13,29 +11,47 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+mod model;
+use model::*;
+pub use model::{Hit, Track};
+#[cfg(test)]
+mod engine;
+#[cfg(test)]
+use crate::public_text::sanitise_public_text;
+#[cfg(test)]
+use engine::*;
+mod seeding;
+#[cfg(test)]
+mod storage;
+#[cfg(test)]
+mod tunnel_http;
+mod vpn;
+mod worker;
+
+fn torrent_id(id: &str) -> Result<(&str, Option<usize>)> {
+    let (album, index) = match id.split_once('/') {
+        Some((album, suffix)) => {
+            let index = suffix.parse::<usize>().context("Invalid track index")?;
+            ensure!(suffix == index.to_string(), "Invalid track index");
+            (album, Some(index))
+        }
+        None => (id, None),
+    };
+    let hash = album.strip_prefix("btih:").context("Invalid torrent ID")?;
+    ensure!(
+        hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid torrent hash"
+    );
+    Ok((hash, index))
+}
 
 pub const DEFAULT_ENDPOINT: &str = "https://apibay.org/q.php";
-const MAX_RESPONSE: usize = 1024 * 1024;
 const CACHE_LIFETIME: Duration = Duration::from_secs(3600);
 
 pub fn default_endpoint() -> String {
     DEFAULT_ENDPOINT.into()
-}
-
-pub fn endpoint(value: &str) -> Result<reqwest::Url, String> {
-    let url = reqwest::Url::parse(value.trim()).map_err(|_| "Enter a complete torrent API URL")?;
-    if value.len() > 2048
-        || !matches!(url.scheme(), "https" | "http")
-        || !url.has_host()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(
-            "Enter an HTTP or HTTPS search endpoint without credentials or a fragment".into(),
-        );
-    }
-    Ok(url)
 }
 
 pub fn set_endpoint(db: &Connection, value: &str) -> Result<(), String> {
@@ -57,66 +73,6 @@ pub fn set_enabled(db: &Connection, enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Hit {
-    pub file_id: String,
-    pub name: String,
-    pub size: u64,
-    pub seeders: u32,
-    pub uploader: String,
-}
-
-#[derive(Deserialize)]
-struct Listing {
-    info_hash: String,
-    name: String,
-    category: String,
-    status: String,
-    username: String,
-    size: String,
-    seeders: String,
-}
-
-fn parse_hits(bytes: &[u8]) -> Result<Vec<Hit>> {
-    let rows: Vec<serde_json::Value> = serde_json::from_slice(bytes)?;
-    let mut seen = HashSet::new();
-    Ok(rows
-        .into_iter()
-        .filter_map(|row| {
-            let row: Listing = serde_json::from_value(row).ok()?;
-            let hash = row.info_hash.to_ascii_lowercase();
-            let name = audio::sanitise_public_text(&row.name);
-            let size: u64 = row.size.parse().ok()?;
-            let seeders: u32 = row.seeders.parse().ok()?;
-            if !matches!(row.category.as_str(), "101" | "104")
-                || !matches!(row.status.to_ascii_lowercase().as_str(), "trusted" | "vip")
-                || hash.len() != 40
-                || !hash.bytes().all(|b| b.is_ascii_hexdigit())
-                || hash.bytes().all(|b| b == b'0')
-                || name.is_empty()
-                || size == 0
-                || size > i64::MAX as u64
-                || seeders == 0
-                || !seen.insert(hash.clone())
-            {
-                return None;
-            }
-            Some(Hit {
-                file_id: format!("btih:{hash}"),
-                name: name.chars().take(250).collect(),
-                size,
-                seeders,
-                uploader: audio::sanitise_public_text(&row.username)
-                    .chars()
-                    .take(80)
-                    .collect(),
-            })
-        })
-        .take(100)
-        .collect())
-}
-
 enum QueueState {
     Empty,
     Waiting,
@@ -125,18 +81,50 @@ enum QueueState {
 
 pub struct TorrentService {
     db_path: PathBuf,
+    #[cfg(test)]
+    fixture_vpn: Option<String>,
     // Only a result returned by the currently configured provider can be queued.
     results: Mutex<VecDeque<(Instant, String, Hit)>>,
     wake: Notify,
+    seed_changed: Notify,
+    seed_checks: Mutex<Vec<tokio::sync::oneshot::Sender<()>>>,
+    manifests: Mutex<VecDeque<Arc<Manifest>>>,
+    preview: Mutex<CancellationToken>,
 }
 
 impl TorrentService {
     pub fn new(db_path: PathBuf) -> Self {
         Self {
             db_path,
+            #[cfg(test)]
+            fixture_vpn: None,
             results: Mutex::default(),
             wake: Notify::new(),
+            seed_changed: Notify::new(),
+            seed_checks: Mutex::default(),
+            manifests: Default::default(),
+            preview: Default::default(),
         }
+    }
+
+    fn bypass_vpn(&self) -> bool {
+        self.db()
+            .ok()
+            .and_then(|db| get_setting(&db, "torrent_bypass_vpn").ok())
+            .as_deref()
+            == Some("true")
+    }
+
+    pub fn network_available(&self) -> bool {
+        self.interface().is_some()
+    }
+
+    fn interface(&self) -> Option<String> {
+        #[cfg(test)]
+        if let Some(dev) = &self.fixture_vpn {
+            return Some(dev.clone());
+        }
+        vpn::interface(self.bypass_vpn()).filter(|_| worker::available())
     }
 
     fn db(&self) -> Result<Connection> {
@@ -159,6 +147,9 @@ impl TorrentService {
             }
             get_setting(&db, "torrent_endpoint").map_err(anyhow::Error::msg)?
         };
+        let Some(dev) = self.interface() else {
+            return Ok(vec![]);
+        };
         let mut url = endpoint(&configured).map_err(anyhow::Error::msg)?;
         let extra = url
             .query_pairs()
@@ -170,22 +161,20 @@ impl TorrentService {
             .extend_pairs(extra)
             .append_pair("q", query)
             .append_pair("cat", "101,104");
-        let mut response = reqwest::Client::builder()
-            .timeout(Duration::from_secs(8))
-            .build()?
-            .get(url)
-            .send()
-            .await?
-            .error_for_status()?;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            ensure!(
-                bytes.len() + chunk.len() <= MAX_RESPONSE,
-                "Torrent search response too large"
-            );
-            bytes.extend_from_slice(&chunk);
+        let stage = tempfile::Builder::new()
+            .prefix(".napstr-torrent-")
+            .tempdir()?;
+        #[cfg(test)]
+        let hits = if self.fixture_vpn.is_some() {
+            fetch_hits(&dev, false, url).await?
+        } else {
+            worker::search(self, stage.path(), &dev, url.as_str()).await?
+        };
+        #[cfg(not(test))]
+        let hits = worker::search(self, stage.path(), &dev, url.as_str()).await?;
+        if self.interface().as_deref() != Some(dev.as_str()) {
+            return Ok(Vec::new());
         }
-        let hits = parse_hits(&bytes)?;
         let db = self.db()?;
         if get_setting(&db, "torrents_enabled").as_deref() != Ok("true")
             || get_setting(&db, "torrent_endpoint").as_deref() != Ok(configured.as_str())
@@ -207,38 +196,162 @@ impl TorrentService {
         Ok(hits)
     }
 
-    pub fn enqueue(&self, id: &str) -> Result<String> {
-        let mut db = self.db()?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    fn trusted_hit(&self, db: &Connection, id: &str) -> Result<Hit> {
         ensure!(
-            get_setting(&tx, "torrents_enabled").as_deref() == Ok("true"),
+            get_setting(db, "torrents_enabled").as_deref() == Ok("true"),
             "Torrent downloads are disabled"
         );
-        let configured = get_setting(&tx, "torrent_endpoint").map_err(anyhow::Error::msg)?;
-        let cache = self
-            .results
+        ensure!(
+            self.interface().is_some(),
+            "Torrent networking is unavailable"
+        );
+        let configured = get_setting(db, "torrent_endpoint").map_err(anyhow::Error::msg)?;
+        self.results
             .lock()
-            .map_err(|_| anyhow!("Torrent cache unavailable"))?;
-        let (_, _, hit) = cache
+            .map_err(|_| anyhow!("Torrent cache unavailable"))?
             .iter()
             .rev()
             .find(|(time, url, hit)| {
                 hit.file_id == id && url == &configured && time.elapsed() < CACHE_LIFETIME
             })
-            .context("Search again to request a current trusted music torrent")?;
+            .map(|(_, _, hit)| hit.clone())
+            .context("Search again to request a current trusted music torrent")
+    }
+
+    fn cached_manifest(&self, hash: &str) -> Result<Option<Arc<Manifest>>> {
+        if let Some(m) = self
+            .manifests
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|m| m.hash == hash)
+        {
+            return Ok(Some(m.clone()));
+        }
+        Ok(None)
+    }
+
+    fn remember(&self, manifest: Manifest) -> Arc<Manifest> {
+        let m = Arc::new(manifest);
+        let mut cache = self.manifests.lock().unwrap();
+        cache.retain(|entry| entry.hash != m.hash);
+        cache.push_back(m.clone());
+        while cache.len() > 8 {
+            cache.pop_front();
+        }
+        m
+    }
+
+    fn metadata(&self, hash: &str) -> Result<Vec<u8>> {
+        if let Some(m) = self.cached_manifest(hash)? {
+            return Ok(m.bytes.clone());
+        }
+        Ok(self
+            .db()?
+            .query_row(
+                "SELECT metadata FROM torrent_albums WHERE hash=?",
+                [hash],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    fn library_tracks(&self, manifest: &Manifest) -> Result<Vec<Track>> {
+        let db = self.db()?;
+        let mut tracks = manifest.tracks.clone();
+        let mut statement = db.prepare("SELECT idx,t.file_id FROM torrent_tracks t JOIN files f ON f.file_id=t.file_id WHERE hash=?")?;
+        let local = statement
+            .query_map([&manifest.hash], |r| {
+                Ok((r.get::<_, usize>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
+        for track in &mut tracks {
+            track.local_id = local.get(&track.index).cloned();
+        }
+        Ok(tracks)
+    }
+
+    pub fn cancel_preview(&self) {
+        self.preview.lock().unwrap().cancel();
+    }
+
+    pub async fn tracks(&self, id: &str) -> Result<Vec<Track>> {
+        self.trusted_hit(&self.db()?, id)?;
+        let (hash, _) = torrent_id(id)?;
+        let token = CancellationToken::new();
+        std::mem::replace(&mut *self.preview.lock().unwrap(), token.clone()).cancel();
+        if let Some(m) = self.cached_manifest(hash)? {
+            return self.library_tracks(&m);
+        }
+        let dev = self
+            .interface()
+            .context("Torrent networking is unavailable")?;
+        let stage = tempfile::Builder::new()
+            .prefix(".napstr-torrent-")
+            .tempdir()?;
+        let job = Job::Preview {
+            hash: hash.into(),
+            metadata: self.metadata(hash)?,
+        };
+        let result = tokio::select! {
+            r = worker::manifest_job(self, stage.path(), &dev, job, hash, |_| Ok(()), || Ok(false)) => r?,
+            _ = token.cancelled() => anyhow::bail!("Selection changed"),
+        };
+        self.library_tracks(&self.remember(result))
+    }
+
+    pub fn enqueue(&self, id: &str) -> Result<String> {
+        let (hash, index) = torrent_id(id)?;
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let hit = self.trusted_hit(&tx, &format!("btih:{hash}"))?;
+        let manifest = self.cached_manifest(hash)?;
+        let album = format!("btih:{hash}");
+        let tracks = manifest
+            .as_ref()
+            .map(|m| self.library_tracks(m))
+            .transpose()?
+            .unwrap_or_default();
+        let (name, size, complete) = if let Some(index) = index {
+            let track = tracks
+                .iter()
+                .find(|track| track.index == index)
+                .context("Select the album again to load this music track")?;
+            (
+                track.path.to_string_lossy().into_owned(),
+                track.size,
+                track.local_id.is_some(),
+            )
+        } else {
+            (
+                hit.name,
+                hit.size,
+                if tracks.is_empty() {
+                    // A retained, completed album remains complete after the in-memory preview cache expires.
+                    tx.query_row("SELECT EXISTS(SELECT 1 FROM network_downloads WHERE source_pubkey='apibay'
+                        AND file_id=? AND status='Verified · Complete')
+                        AND EXISTS(SELECT 1 FROM torrent_tracks WHERE hash=?2)
+                        AND NOT EXISTS(SELECT 1 FROM torrent_tracks t LEFT JOIN files f ON t.file_id=f.file_id
+                            WHERE t.hash=?2 AND f.file_id IS NULL)", params![id,hash], |r| r.get(0))?
+                } else {
+                    tracks.iter().all(|track| track.local_id.is_some())
+                },
+            )
+        };
         let existing = tx.query_row(
-            "SELECT request_id FROM network_downloads WHERE file_id=?
-             AND status!='Cancelled' AND status NOT LIKE 'Failed%'
-             AND (status!='Verified · Complete' OR EXISTS(SELECT 1 FROM files WHERE path=network_downloads.destination))
+            "SELECT request_id FROM network_downloads WHERE source_pubkey='apibay' AND
+             ((file_id IN (?1,?2) AND status NOT IN ('Cancelled','Verified · Complete') AND status NOT LIKE 'Failed%')
+             OR (file_id=?1 AND status='Verified · Complete' AND ?3))
              ORDER BY rowid DESC LIMIT 1",
-            [id], |row| row.get(0),
+            params![id,album,complete], |row| row.get(0),
         ).optional()?;
         if let Some(existing) = existing {
             return Ok(existing);
         }
         let request = uuid::Uuid::new_v4().to_string();
         tx.execute("INSERT INTO network_downloads(request_id,file_id,source_pubkey,filename,size,progress,status,speed,destination,onion,updated_at) VALUES(?,?,'apibay',?,?,0,'Queued','Queued','','',?)",
-            params![request, id, hit.name, hit.size, chrono::Utc::now().to_rfc3339()])?;
+            params![request, id, name, size, chrono::Utc::now().to_rfc3339()])?;
         tx.commit()?;
         self.wake.notify_one();
         Ok(request)
@@ -254,7 +367,14 @@ impl TorrentService {
                     tokio::spawn(async move {
                         if let Err(error) = service.run(&request, &file_id, &network).await {
                             if let Ok(db) = service.db() {
-                                let _ = db.execute("UPDATE network_downloads SET status=?,speed='—' WHERE request_id=? AND status!='Cancelled'", params![format!("Failed: {error}"),request]);
+                                let status = if error.is::<worker::RouteChanged>()
+                                    || service.interface().is_none()
+                                {
+                                    "Queued".into()
+                                } else {
+                                    format!("Failed: {error}")
+                                };
+                                let _ = db.execute("UPDATE network_downloads SET status=?,speed='—',progress=0 WHERE request_id=? AND status!='Cancelled'", params![status,request]);
                             }
                         }
                         service.wake.notify_one();
@@ -291,13 +411,14 @@ impl TorrentService {
             return Ok(QueueState::Empty);
         };
         if paused
+            || self.interface().is_none()
             || network::active_download_count(&tx).map_err(anyhow::Error::msg)?
                 >= network::MAX_ACTIVE_DOWNLOADS
         {
             return Ok(QueueState::Waiting);
         }
         tx.execute(
-            "UPDATE network_downloads SET status='Finding torrent peers',speed='Connecting…' WHERE request_id=?",
+            "UPDATE network_downloads SET status='Finding torrent peers',speed='Connecting… 0/0' WHERE request_id=?",
             [&request],
         )?;
         tx.commit()?;
@@ -314,7 +435,7 @@ impl TorrentService {
         id: &str,
         network: &Arc<network::NetworkService>,
     ) -> Result<()> {
-        let hash = id.strip_prefix("btih:").context("Invalid torrent ID")?;
+        let (hash, index) = torrent_id(id)?;
         let folder =
             PathBuf::from(get_setting(&self.db()?, "shared_folder").map_err(anyhow::Error::msg)?)
                 .canonicalize()?;
@@ -327,139 +448,36 @@ impl TorrentService {
             stage_builder.permissions(fs::Permissions::from_mode(0o700));
         }
         let stage = stage_builder.tempdir_in(&folder)?;
-        let session = Session::new_with_opts(
-            stage.path().into(),
-            SessionOptions {
-                dht: Some(DhtSessionConfig {
-                    persistence: None,
-                    ..Default::default()
-                }),
-                disable_local_service_discovery: true,
-                ..Default::default()
-            },
-        )
-        .await?;
-        let result = tokio::select! {
-            result = self.receive(request, hash, stage.path(), &session, network.transfers()) => result,
-            result = async {
-                loop {
-                    if !self.active(request)? { return Err(anyhow!("Cancelled")); }
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                }
-            } => result,
+        let dev = self.interface().context(worker::RouteChanged)?;
+        let job = Job::Download {
+            hash: hash.into(),
+            index,
+            metadata: self.metadata(hash)?,
         };
-        session.stop().await;
-        let files = result?;
+        let manifest = worker::manifest_job(self, stage.path(), &dev, job, hash, |progress| {
+            self.db()?.execute("UPDATE network_downloads SET status=?,speed=?,progress=? WHERE request_id=? AND status!='Cancelled'",
+                params![progress.status(), progress.speed, progress.percent, request])?;
+            Ok(())
+        }, || {
+            ensure!(self.active(request)?, "Cancelled");
+            Ok(network.transfers().is_paused())
+        }).await?;
+        let files = manifest
+            .tracks
+            .iter()
+            .filter(|t| index.is_none_or(|i| t.index == i))
+            .cloned()
+            .collect();
+        let manifest = self.remember(manifest);
         let db = self.db_path.clone();
         let request = request.to_owned();
         let ids = tokio::task::spawn_blocking(move || {
-            import_music(&db, &request, &folder, stage.path(), files)
+            import_music(&db, &request, &folder, stage.path(), &manifest, files)
         })
         .await??;
+        self.seed_changed.notify_one();
         network.queue_catalogue_files(ids);
         Ok(())
-    }
-
-    async fn receive(
-        &self,
-        request: &str,
-        hash: &str,
-        stage: &Path,
-        session: &Arc<Session>,
-        transfers: &crate::transfer::TransferService,
-    ) -> Result<Vec<PathBuf>> {
-        let options = AddTorrentOptions {
-            list_only: true,
-            ..Default::default()
-        };
-        let magnet = format!("magnet:?xt=urn:btih:{hash}");
-        let response = tokio::time::timeout(
-            Duration::from_secs(120),
-            session.add_torrent(AddTorrent::from_url(magnet), Some(options)),
-        )
-        .await
-        .context("Timed out finding torrent metadata")??;
-        let AddTorrentResponse::ListOnly(list) = response else {
-            anyhow::bail!("Missing torrent metadata");
-        };
-        self.download_music(request, stage, session, list, transfers)
-            .await
-    }
-
-    async fn download_music(
-        &self,
-        request: &str,
-        stage: &Path,
-        session: &Arc<Session>,
-        list: librqbit::ListOnlyResponse,
-        transfers: &crate::transfer::TransferService,
-    ) -> Result<Vec<PathBuf>> {
-        let mut files = Vec::new();
-        let mut indices = Vec::new();
-        for (index, file) in list.info.iter_file_details().enumerate() {
-            let path = file.filename.to_pathbuf();
-            ensure!(
-                path.components().all(|p| matches!(p, Component::Normal(_)))
-                    && !file.attrs().symlink
-                    && file.symlink_path.is_none(),
-                "Unsafe torrent file name"
-            );
-            if !file.attrs().padding && !file.attrs().executable && supported_audio_path(&path) {
-                indices.push(index);
-                files.push(path);
-            }
-        }
-        ensure!(!files.is_empty(), "Torrent has no supported music files");
-        let mut paused = transfers.is_paused();
-        let handle = session
-            .add_torrent(
-                AddTorrent::from_bytes(list.torrent_bytes),
-                Some(AddTorrentOptions {
-                    paused,
-                    output_folder: Some(stage.to_str().context("Invalid staging path")?.into()),
-                    only_files: Some(indices),
-                    initial_peers: Some(list.seen_peers),
-                    ..Default::default()
-                }),
-            )
-            .await?
-            .into_handle()
-            .context("Torrent did not start")?;
-        let mut previous_bytes = 0;
-        let mut last_activity = Instant::now();
-        loop {
-            let should_pause = transfers.is_paused();
-            if should_pause != paused {
-                if should_pause {
-                    session.pause(&handle).await?;
-                } else {
-                    session.unpause(&handle).await?;
-                }
-                paused = should_pause;
-            }
-            let stats = handle.stats();
-            if let Some(error) = stats.error {
-                anyhow::bail!("{error}");
-            }
-            if stats.finished && !paused {
-                break;
-            }
-            if paused || stats.live.is_none() || stats.progress_bytes != previous_bytes {
-                previous_bytes = stats.progress_bytes;
-                last_activity = Instant::now();
-            }
-            ensure!(
-                last_activity.elapsed() < Duration::from_secs(300),
-                "Torrent peers stopped sending data"
-            );
-            let speed = stats
-                .live
-                .map(|s| s.download_speed.to_string())
-                .unwrap_or_else(|| "—".into());
-            self.db()?.execute("UPDATE network_downloads SET status=?,speed=?,progress=? WHERE request_id=? AND status!='Cancelled'", params![if paused {"Paused"} else {"Downloading via BitTorrent"},speed,99.9_f64.min(100.0 * stats.progress_bytes as f64 / stats.total_bytes.max(1) as f64),request])?;
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-        Ok(files)
     }
 }
 
@@ -468,18 +486,24 @@ fn import_music(
     request: &str,
     folder: &Path,
     stage: &Path,
-    files: Vec<PathBuf>,
+    manifest: &Manifest,
+    files: Vec<Track>,
 ) -> Result<Vec<String>> {
     let mut verified = Vec::new();
-    for relative in files {
-        let path = stage.join(relative);
+    let selected = files.iter().map(|track| track.index).collect();
+    for track in files {
+        let path = stage
+            .join(format!("file-{}", track.index))
+            .with_extension(track.path.extension().context("Missing music extension")?);
         ensure!(
-            path.canonicalize()?.starts_with(stage) && path.symlink_metadata()?.is_file(),
+            path.canonicalize()? == path
+                && path.symlink_metadata()?.is_file()
+                && path.metadata()?.len() == track.size,
             "Invalid staged file"
         );
         let audio = audio::validate_audio(&path).map_err(anyhow::Error::msg)?;
         let (id, size) = hash_file(&path).map_err(anyhow::Error::msg)?;
-        verified.push((path, id, size, audio));
+        verified.push((track.index, path, id, size, audio));
     }
     let mut db = open_connection(db_path).map_err(anyhow::Error::msg)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -495,7 +519,12 @@ fn import_music(
     let mut links = Vec::new();
     let mut first = None;
     let result = (|| -> Result<()> {
-        for (path, id, size, audio) in verified {
+        tx.execute(
+            "INSERT OR IGNORE INTO torrent_albums(hash,metadata) VALUES(?,?)",
+            params![manifest.hash, manifest.bytes],
+        )?;
+        seeding::save_boundaries(&tx, stage, manifest, &selected)?;
+        for (index, path, id, size, audio) in verified {
             ensure!(
                 !tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM blocked_files WHERE file_id=?)",
@@ -513,7 +542,8 @@ fn import_music(
                 if let Some(existing) = existing.map(PathBuf::from).filter(|p| p.is_file()) {
                     existing
                 } else {
-                    let filename = path
+                    let filename = manifest.layout[index]
+                        .path
                         .file_name()
                         .and_then(|s| s.to_str())
                         .context("Invalid music filename")?;
@@ -524,6 +554,10 @@ fn import_music(
                         .map_err(anyhow::Error::msg)?;
                     dest
                 };
+            tx.execute(
+                "INSERT OR REPLACE INTO torrent_tracks(hash,idx,file_id) VALUES(?,?,?)",
+                params![manifest.hash, index, id],
+            )?;
             first.get_or_insert(destination);
             ids.push(id);
         }
@@ -548,6 +582,10 @@ pub fn staging_name(name: &std::ffi::OsStr) -> bool {
 }
 
 pub fn recover(db: &Connection, folder: &Path) -> Result<()> {
+    db.execute_batch("CREATE INDEX IF NOT EXISTS completed_torrent_downloads ON network_downloads(file_id) WHERE source_pubkey='apibay' AND status='Verified · Complete';
+        CREATE TABLE IF NOT EXISTS torrent_albums (hash TEXT PRIMARY KEY, metadata BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS torrent_boundaries (hash TEXT NOT NULL, idx INTEGER NOT NULL, pos INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(hash,idx,pos));
+        CREATE TABLE IF NOT EXISTS torrent_tracks (hash TEXT NOT NULL, idx INTEGER NOT NULL, file_id TEXT NOT NULL, PRIMARY KEY(hash,idx));")?;
     let mut stmt =
         db.prepare("SELECT request_id FROM network_downloads WHERE source_pubkey='apibay'")?;
     for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
@@ -579,21 +617,40 @@ mod tests {
         let init = || crate::initialise_database(&path, tmp.path()).map_err(anyhow::Error::msg);
         init()?;
         let db = Connection::open(&path)?;
-        db.execute("UPDATE settings SET value='' WHERE key='torrents_enabled'", [])?;
+        db.execute(
+            "UPDATE settings SET value='' WHERE key='torrents_enabled'",
+            [],
+        )?;
         init()?;
         assert_eq!(get_setting(&db, "torrents_enabled").unwrap(), "true");
+        let settings = crate::load_settings(&db).map_err(anyhow::Error::msg)?;
+        assert_eq!(settings.torrent_bypass_vpn, Some(false));
+        db.execute(
+            "UPDATE settings SET value='true' WHERE key='torrent_bypass_vpn'",
+            [],
+        )?;
         set_enabled(&db, false).map_err(anyhow::Error::msg)?;
         init()?;
+        assert!(TorrentService::new(path.clone()).bypass_vpn());
         assert_eq!(get_setting(&db, "torrents_enabled").unwrap(), "false");
         Ok(())
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn configured_search_checks_trust_category_and_queue_permissions() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let db_path = tmp.path().join("napstr.sqlite3");
         crate::initialise_database(&db_path, tmp.path()).map_err(anyhow::Error::msg)?;
-        let service = TorrentService::new(db_path);
+        let mut service = TorrentService::new(db_path);
+        service.fixture_vpn = Some(
+            if cfg!(target_os = "macos") {
+                "lo0"
+            } else {
+                "lo"
+            }
+            .into(),
+        );
         let db = service.db()?;
         assert_eq!(get_setting(&db, "torrents_enabled").unwrap(), "true");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -655,104 +712,6 @@ mod tests {
         assert!(service.active(&request)?);
         assert!(service.enqueue(id).is_err());
         assert!(service.search("fixture").await?.is_empty());
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn loopback_torrent_imports_only_verified_music() -> Result<()> {
-        use librqbit::{create_torrent, spawn_utils::BlockingSpawner, ListenerOptions};
-        let tmp = tempfile::tempdir()?;
-        let db_path = tmp.path().join("napstr.sqlite3");
-        crate::initialise_database(&db_path, tmp.path()).map_err(anyhow::Error::msg)?;
-        let folder = tmp.path().join("Downloads").canonicalize()?;
-        let source = tmp.path().join("seed");
-        fs::create_dir(&source)?;
-        let wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x44\xac\0\0\x88\x58\x01\0\x02\0\x10\0data\x04\0\0\0song";
-        fs::write(source.join("track.wav"), wav)?;
-        let mut second = wav.to_vec();
-        *second.last_mut().unwrap() = b'2';
-        fs::write(source.join("second.wav"), second)?;
-        fs::write(source.join("notes.txt"), "liner notes")?;
-        let torrent = create_torrent(&source, Default::default(), &BlockingSpawner::new(1)).await?;
-        let offline = || SessionOptions {
-            dht: None,
-            disable_trackers: true,
-            disable_local_service_discovery: true,
-            ..Default::default()
-        };
-        let seed = Session::new_with_opts(
-            source.clone(),
-            SessionOptions {
-                listen: Some(ListenerOptions {
-                    listen_addr: "127.0.0.1:0".parse()?,
-                    ..Default::default()
-                }),
-                ..offline()
-            },
-        )
-        .await?;
-        let handle = seed
-            .add_torrent(
-                AddTorrent::from_bytes(torrent.as_bytes()?),
-                Some(AddTorrentOptions {
-                    overwrite: true,
-                    output_folder: Some(source.to_string_lossy().into_owned()),
-                    ..Default::default()
-                }),
-            )
-            .await?
-            .into_handle()
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(15), handle.wait_until_completed()).await??;
-        let service = TorrentService::new(db_path.clone());
-        let db = service.db()?;
-        let request = uuid::Uuid::new_v4().to_string();
-        db.execute("INSERT INTO network_downloads(request_id,file_id,source_pubkey,filename,size,progress,status,speed,destination,onion,updated_at) VALUES(?,?,'apibay','Fixture',100,0,'Finding torrent peers','','','','')",
-            params![request,format!("btih:{}", torrent.info_hash().as_string())])?;
-        let stage = tempfile::Builder::new()
-            .prefix(&format!(".napstr-torrent-{request}"))
-            .rand_bytes(0)
-            .tempdir_in(&folder)?;
-        let client = Session::new_with_opts(stage.path().into(), offline()).await?;
-        let meta = tokio::time::timeout(
-            Duration::from_secs(15),
-            client.add_torrent(
-                AddTorrent::from_url(torrent.as_magnet().to_string()),
-                Some(AddTorrentOptions {
-                    initial_peers: Some(vec![seed.listen_addr().unwrap()]),
-                    list_only: true,
-                    ..Default::default()
-                }),
-            ),
-        )
-        .await??;
-        let AddTorrentResponse::ListOnly(list) = meta else {
-            panic!("Expected metadata");
-        };
-        let transfers = crate::transfer::TransferService::new(
-            db_path.clone(),
-            Arc::new(crate::tor::TorManager::new(
-                tmp.path().into(),
-                tmp.path().into(),
-            )),
-        );
-        let files = tokio::time::timeout(
-            Duration::from_secs(20),
-            service.download_music(&request, stage.path(), &client, list, &transfers),
-        )
-        .await??;
-        assert_eq!(files.len(), 2);
-        assert!(files.iter().all(|path| path.extension().unwrap() == "wav"));
-        client.stop().await;
-        seed.stop().await;
-        let ids = import_music(&db_path, &request, &folder, stage.path(), files)?;
-        assert!(ids.contains(&hash_file(&source.join("track.wav")).unwrap().0));
-        assert!(ids.contains(&hash_file(&source.join("second.wav")).unwrap().0));
-        assert_eq!(fs::read(folder.join("track.wav"))?, wav);
-        assert!(!folder.join("notes.txt").exists());
-        let local = crate::load_files(&db, None).unwrap();
-        assert_eq!(local.len(), 2);
-        assert!(local.iter().all(|track| ids.contains(&track.file_id)));
         Ok(())
     }
 }

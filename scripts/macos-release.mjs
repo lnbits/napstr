@@ -356,7 +356,9 @@ async function verifyApp(runner, app, product, expectedArch, team) {
   const info = await runner.plist(await readFile(join(app, 'Contents/Info.plist'), 'utf8'));
   if (info.CFBundleIdentifier !== product.identifier || info.CFBundleExecutable !== product.binary) throw new Error('Unexpected app bundle identity');
   if (info.CFBundleShortVersionString !== product.bundleVersion || info.CFBundleVersion !== product.bundleVersion) throw new Error('App metadata does not match the release version');
-  for (const path of await nativeFiles(app)) {
+  const files = await nativeFiles(app);
+  if (product.name === 'Napstr' && !files.includes(join(app, 'Contents/MacOS/napstr-torrent-worker'))) throw new Error('The app is missing its torrent worker');
+  for (const path of files) {
     const result = await runner.run('Verify native architecture', '/usr/bin/lipo', ['-archs', path]);
     if (!result.stdout.trim().split(/\s+/).includes(expectedArch)) throw new Error(`Wrong architecture: ${relative(app, path)}`);
   }

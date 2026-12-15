@@ -32,7 +32,7 @@ async function setupFolderPicker(page, outcome) {
       const response = await invoke(cmd, args);
       if (cmd === 'get_snapshot' || cmd === 'save_settings') {
         // Model a backend which would accept stale settings: the UI must send
-        // its refreshed path when Apply is clicked, even while scanning.
+        // its refreshed path when Save changes is clicked, even while scanning.
         if (cmd === 'save_settings') folder = args.settings.napstrFolder;
         response.settings.napstrFolder = folder;
       }
@@ -45,7 +45,7 @@ async function setupFolderPicker(page, outcome) {
 }
 
 for (const outcome of ['success', 'pending', 'scan-failed', 'cancel', 'rejected']) {
-  test(`folder selection: ${outcome} displays the saved path and preserves it through Apply`, async ({ page }) => {
+  test(`folder selection: ${outcome} displays the saved path and preserves it after saving settings`, async ({ page }) => {
     await setupFolderPicker(page, outcome);
     await page.locator('.folder-path').getByRole('button', { name: 'Browse…', exact: true }).click();
     const expected = ['cancel', 'rejected'].includes(outcome) ? '/music' : '/new-music';
@@ -53,8 +53,8 @@ for (const outcome of ['success', 'pending', 'scan-failed', 'cancel', 'rejected'
     if (outcome === 'rejected') await expect(page.locator('.network-strip')).toContainText('not writable');
     await expect(page.locator('.folder-path input')).toHaveValue(expected);
     await page.locator('.tool-button').filter({ hasText: /Settings$/ }).click();
-    await expect(page.locator('fieldset').filter({ hasText: 'Downloads and shared audio' }).locator('input[readonly]')).toHaveValue(expected);
-    await page.getByRole('button', { name: 'Apply', exact: true }).click();
+    await expect(page.locator('fieldset').filter({ hasText: 'Shared audio folder' }).locator('input[readonly]')).toHaveValue(expected);
+    await page.getByRole('button', { name: 'Save changes', exact: true }).click();
     await expect.poll(() => page.evaluate(() => window.calls.filter(({ cmd }) => cmd === 'save_settings').at(-1)?.args.settings.napstrFolder)).toBe(expected);
     if (outcome === 'pending') await page.evaluate(() => window.finishFolderScan());
     await page.locator('.tool-button').filter({ hasText: /Shared$/ }).click();

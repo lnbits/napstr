@@ -1,0 +1,85 @@
+diff --git a/include/libtorrent/aux_/enum_net.hpp b/include/libtorrent/aux_/enum_net.hpp
+index 42a6fc1..6ea9c97 100644
+--- a/include/libtorrent/aux_/enum_net.hpp
++++ b/include/libtorrent/aux_/enum_net.hpp
+@@ -164,41 +164,17 @@ enum class if_state : std::uint8_t {
+ 
+ 		ec.clear();
+ 
+-#if TORRENT_HAS_BINDTODEVICE
+-		// try to use SO_BINDTODEVICE here, if that exists. If it fails,
+-		// fall back to the mechanism we have below
+-		aux::bind_device(sock, device_name, ec);
+-		if (ec)
++#if !TORRENT_HAS_BINDTODEVICE
++#error Napstr requires native interface binding
+ #endif
++		if (protocol != tcp::v4())
+ 		{
+-			ec.clear();
+-			// TODO: 2 this could be done more efficiently by just looking up
+-			// the interface with the given name, maybe even with if_nametoindex()
+-			std::vector<ip_interface> ifs = enum_net_interfaces(ios, ec);
+-			if (ec) return bind_ep.address();
+-
+-			bool found = false;
+-
+-			for (auto const& iface : ifs)
+-			{
+-				// we're looking for a specific interface, and its address
+-				// (which must be of the same family as the address we're
+-				// connecting to)
+-				if (std::strcmp(iface.name, device_name) != 0) continue;
+-				if (iface.interface_address.is_v4() != (protocol == boost::asio::ip::tcp::v4()))
+-					continue;
+-
+-				bind_ep.address(iface.interface_address);
+-				found = true;
+-				break;
+-			}
+-
+-			if (!found)
+-			{
+-				ec = error_code(boost::system::errc::no_such_device, generic_category());
+-				return bind_ep.address();
+-			}
++			ec = error_code(boost::system::errc::address_family_not_supported, generic_category());
++			return bind_ep.address();
+ 		}
++		aux::bind_device(sock, device_name, ec);
++		if (ec) return bind_ep.address();
++
+ 		sock.bind(bind_ep, ec);
+ 		return bind_ep.address();
+ 	}
+diff --git a/src/session_impl.cpp b/src/session_impl.cpp
+index 5d26ace..e0cf609 100644
+--- a/src/session_impl.cpp
++++ b/src/session_impl.cpp
+@@ -1739,7 +1739,7 @@ retry:
+ 						, lep.device.c_str(), ec.message().c_str());
+ 				}
+ #endif // TORRENT_DISABLE_LOGGING
+-				ec.clear();
++				if (ec) return ret;
+ #endif // TORRENT_HAS_BINDTODEVICE
+ 			}
+ 
+@@ -1884,7 +1884,7 @@ retry:
+ 						, lep.device.c_str(), ec.message().c_str());
+ 				}
+ #endif // TORRENT_DISABLE_LOGGING
+-				ec.clear();
++				if (ec) return ret;
+ 			}
+ #endif
+ 			ret->udp_sock->sock.bind(udp_bind_ep, ec);
+@@ -2057,7 +2057,7 @@ retry:
+ 				// we're looking for a specific interface, and its address
+ 				// (which must be of the same family as the address we're
+ 				// connecting to)
+-				if (iface.device != ipface.name) continue;
++				if (iface.device != ipface.name || !ipface.interface_address.is_v4()) continue;
+ 
+ 				bool const local = iface.local
+ 					|| ipface.interface_address.is_loopback()

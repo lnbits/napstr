@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "identifier": "social.napstr.desktop",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "cargo build --manifest-path src-tauri/Cargo.toml --bin napstr-torrent-worker && npm run dev",
     "devUrl": "http://localhost:5173",
     "beforeBuildCommand": "npm run build",
     "frontendDist": "../build"
@@ -41,7 +41,7 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "resources": ["resources/tor/**/*"],
+    "resources": ["resources/tor/**/*", "resources/licenses/*"],
     "category": "Utility",
     "shortDescription": "Decentralised private audio sharing",
     "longDescription": "Napstr combines public audio discovery with private Tor transfers.",
@@ -51,7 +51,7 @@
         "bundleMediaFramework": true
       },
       "deb": {
-        "depends": []
+        "depends": ["iproute2"]
       }
     },
     "windows": {

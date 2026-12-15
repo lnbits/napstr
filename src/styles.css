@@ -360,3 +360,12 @@ html:lang(hi) .app-window, html:lang(bn) .app-window { line-height: 1.25; }
 .trollbox-log, .track-discussion-log { overflow-anchor: none; }
 
 .progress.torrent-progress span { background: repeating-linear-gradient(90deg, #8040bd 0 7px, #b97aea 7px 9px); border-color: #562684; }
+
+.album-message { margin: 8px; }
+.album-tracks { padding: 0 5px 4px; }
+.album-track { display: flex; gap: 6px; justify-content: space-between; align-items: center; padding: 4px 2px; border-bottom: 1px solid #bbb; }
+.album-track:last-child { border-bottom: 0; }
+.album-track > span { min-width: 0; overflow-wrap: anywhere; }
+.album-track b, .album-track small { display: block; }
+.album-track small { color: #555; }
+.album-track button { flex: none; min-width: 0; }

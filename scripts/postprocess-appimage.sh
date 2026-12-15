@@ -30,6 +30,10 @@ trap 'rm -rf -- "$work_dir"' EXIT
 )
 
 app_dir="$work_dir/squashfs-root"
+if [[ ! -x "$app_dir/usr/bin/napstr-torrent-worker" ]]; then
+  echo "The AppImage is missing its torrent worker" >&2
+  exit 1
+fi
 if [[ ! -x "$app_dir/usr/bin/napstr" ]]; then
   echo "The AppImage does not contain usr/bin/napstr" >&2
   exit 1
@@ -41,7 +45,7 @@ fi
 # links the ALSA compatibility library even when PulseAudio is the selected
 # output. Keep these stable dependencies inside the AppImage.
 if [[ ! -e "$app_dir/usr/lib/libz.so.1" ]]; then
-  zlib_path="$(ldconfig -p 2>/dev/null | awk '$1 == "libz.so.1" { print $NF; exit }')"
+  zlib_path="$(ldconfig -p 2>/dev/null | awk '$1 == "libz.so.1" && !path { path=$NF } END { print path }')"
   if [[ -z "$zlib_path" || ! -e "$zlib_path" ]]; then
     echo "The build host does not provide libz.so.1 for the AppImage" >&2
     exit 1
@@ -51,7 +55,7 @@ if [[ ! -e "$app_dir/usr/lib/libz.so.1" ]]; then
 fi
 
 if [[ ! -e "$app_dir/usr/lib/libasound.so.2" ]]; then
-  alsa_path="$(ldconfig -p 2>/dev/null | awk '$1 == "libasound.so.2" { print $NF; exit }')"
+  alsa_path="$(ldconfig -p 2>/dev/null | awk '$1 == "libasound.so.2" && !path { path=$NF } END { print path }')"
   if [[ -z "$alsa_path" || ! -e "$alsa_path" ]]; then
     echo "The build host does not provide libasound.so.2 for the AppImage" >&2
     exit 1

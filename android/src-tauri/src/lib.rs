@@ -1219,6 +1219,7 @@ fn podcast_media_track(episode: &PodcastEpisode, size: u64) -> Result<RemoteTrac
         size,
         tags: "podcast".into(),
         local: true,
+        torrent_seeders: None,
         sources: Vec::new(),
     })
 }
@@ -2368,6 +2369,7 @@ mod tests {
                     size: bytes.len() as u64,
                     tags: String::new(),
                     local: true,
+                    torrent_seeders: None,
                     sources: Vec::new(),
                 };
                 let desktop_endpoint = Endpoint::builder(presets::Minimal)
@@ -2529,6 +2531,7 @@ mod tests {
             size: bytes.len() as u64,
             tags: String::new(),
             local: true,
+            torrent_seeders: None,
             sources: Vec::new(),
         };
         fs::write(audio.join(format!("{file_id}.mp3")), bytes).unwrap();

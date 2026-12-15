@@ -680,6 +680,7 @@ fn catalogue_track(event: &Event) -> Option<RemoteTrack> {
         size: entry.size,
         tags: entry.tags,
         local: false,
+        torrent_seeders: None,
         sources: Vec::new(),
     })
 }

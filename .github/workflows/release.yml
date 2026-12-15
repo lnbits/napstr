@@ -47,6 +47,10 @@ jobs:
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v7
+      - name: Embed the Windows C++ runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-C target-feature=+crt-static" >> $env:GITHUB_ENV'
       - name: Validate release tag
         shell: bash
         run: |
@@ -72,6 +76,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             build-essential \
+            cmake \
             curl \
             file \
             gstreamer1.0-alsa \
@@ -126,6 +131,17 @@ jobs:
           releaseDraft: true
           prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
           args: ${{ matrix.args }}
+      - name: Verify the installed Windows torrent worker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe | Select-Object -First 1
+          $install = Join-Path $env:RUNNER_TEMP 'napstr-installed'
+          $result = Start-Process $installer.FullName -ArgumentList '/S',"/D=$install" -PassThru -Wait
+          if ($result.ExitCode -ne 0) { throw "NSIS exited with $($result.ExitCode)" }
+          $env:NAPSTR_TEST_WORKER = Join-Path $install 'napstr-torrent-worker.exe'
+          $env:NAPSTR_TEST_STAGE = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ".napstr-torrent-$([guid]::NewGuid())")).FullName
+          node -e "const r = require('node:child_process').spawnSync(process.env.NAPSTR_TEST_WORKER, ['--sandbox-job', '--check-sandbox'], {cwd: process.env.NAPSTR_TEST_STAGE, timeout: 30000}); if (r.status !== 0) throw Error(r.error || 'Installed AppContainer worker failed')"
       - name: Repair and smoke-test Linux AppImage
         if: matrix.platform == 'ubuntu-22.04'
         shell: bash

@@ -1,0 +1,2 @@
+src-tauri/rasterbar/require-interface.patch text eol=lf
+src-tauri/tests/fixtures/*.torrent binary

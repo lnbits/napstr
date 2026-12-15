@@ -58,6 +58,27 @@ test('Napstrfy full access plays host matches while network search waits, then a
   await expect(page.locator('.track-list')).toHaveAttribute('aria-busy', 'false');
 });
 
+test('Napstrfy shows swarm counts and Napstr source counts for remote search matches', async ({ page }) => {
+  await openSearch(page);
+  await search(page, 'music');
+  await finish(page, 'remote_library', 'music', [track('a')]);
+  const torrent = (id, torrentSeeders) => ({
+    ...track(id, false), fileId: 'btih:' + id.repeat(40), torrentSeeders
+  });
+  await finish(page, 'remote_search', 'music', [
+    torrent('b', 13), torrent('c', 1), torrent('d', 0), torrent('e'),
+    { ...track('f', false), sources: [{ pubkey: 'one' }, { pubkey: 'two' }] }
+  ]);
+  const meta = (id) => page.locator('.track-row').filter({ hasText: 'Track ' + id }).locator('.track-meta');
+  await expect(meta('b')).toContainText('BitTorrent · 13 seeders');
+  await expect(meta('c')).toContainText('BitTorrent · 1 seeder');
+  await expect(meta('d')).toContainText('BitTorrent · 0 seeders');
+  await expect(meta('e')).toContainText('BitTorrent');
+  await expect(meta('e')).not.toContainText('seeder');
+  await expect(meta('f')).toContainText('2 seeders');
+  await expect(meta('a')).not.toContainText('seeder');
+});
+
 test('Napstrfy keeps host matches when the network search fails', async ({ page }) => {
   await openSearch(page);
   await search(page, 'music');

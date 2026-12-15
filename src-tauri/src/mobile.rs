@@ -464,13 +464,8 @@ impl MobileService {
         request: ClientRequest,
         send: &mut iroh::endpoint::SendStream,
     ) -> Result<(), String> {
-        if let ClientRequest::Pair {
-            token,
-            device_name,
-        } = request
-        {
-            let stream_only =
-                self.accept_pairing(remote_id, &token, &device_name)?;
+        if let ClientRequest::Pair { token, device_name } = request {
+            let stream_only = self.accept_pairing(remote_id, &token, &device_name)?;
             return write_response(
                 send,
                 &ServerResponse::Paired {
@@ -508,7 +503,10 @@ impl MobileService {
                 let (remote, torrents) = if stream_only {
                     (Vec::new(), Vec::new())
                 } else {
-                    let (remote, torrents) = tokio::join!(self.network.search(query), self.network.torrents.search(query));
+                    let (remote, torrents) = tokio::join!(
+                        self.network.search(query),
+                        self.network.torrents.search(query)
+                    );
                     let torrents = torrents.unwrap_or_default();
                     let remote = match remote {
                         Err(_) if !torrents.is_empty() => Vec::new(),
@@ -516,9 +514,7 @@ impl MobileService {
                     };
                     (remote, torrents)
                 };
-                let mut torrent_seeders = std::collections::HashMap::new();
                 for hit in torrents {
-                    torrent_seeders.insert(hit.file_id.clone(), hit.seeders as usize);
                     tracks.push(RemoteTrack {
                         file_id: hit.file_id,
                         filename: hit.name.clone(),
@@ -530,6 +526,7 @@ impl MobileService {
                         size: hit.size,
                         tags: String::new(),
                         local: false,
+                        torrent_seeders: Some(hit.seeders),
                         sources: Vec::new(),
                     });
                 }
@@ -550,6 +547,7 @@ impl MobileService {
                         size: result.size,
                         tags: result.tags,
                         local: false,
+                        torrent_seeders: None,
                         sources: result
                             .sources
                             .into_iter()
@@ -561,7 +559,9 @@ impl MobileService {
                     });
                 }
                 let seeder_count = |track: &RemoteTrack| {
-                    torrent_seeders.get(&track.file_id).copied().unwrap_or(track.sources.len())
+                    track
+                        .torrent_seeders
+                        .map_or(track.sources.len(), |count| count as usize)
                 };
                 tracks.sort_by(|left, right| {
                     right
@@ -662,6 +662,7 @@ impl MobileService {
                                     size: file.size,
                                     tags: file.tags,
                                     local: true,
+                                    torrent_seeders: None,
                                     sources: Vec::new(),
                                 },
                             )
@@ -751,23 +752,12 @@ impl MobileService {
         }
     }
 
-    fn accept_pairing(
-        &self,
-        remote_id: &str,
-        token: &str,
-        name: &str,
-    ) -> Result<bool, String> {
+    fn accept_pairing(&self, remote_id: &str, token: &str, name: &str) -> Result<bool, String> {
         let mut pairing = self
             .pairing
             .lock()
             .map_err(|_| "pairing state lock was poisoned")?;
-        accept_pairing(
-            &self.db_path,
-            &mut pairing,
-            remote_id,
-            token,
-            name,
-        )
+        accept_pairing(&self.db_path, &mut pairing, remote_id, token, name)
     }
 
     fn authorise(&self, remote_id: &str) -> Result<bool, String> {
@@ -850,7 +840,10 @@ fn check_request_permission(stream_only: bool, request: &ClientRequest) -> Resul
         | ClientRequest::Available { .. }
         | ClientRequest::Status
         | ClientRequest::Ping => Ok(()),
-        _ => Err("This phone has read-only access. Downloads on the Napstr host are not permitted.".into()),
+        _ => Err(
+            "This phone has read-only access. Downloads on the Napstr host are not permitted."
+                .into(),
+        ),
     }
 }
 
@@ -888,6 +881,7 @@ fn remote_audiobook(
                     size: chapter.size,
                     tags: "audiobook".into(),
                     local: false,
+                    torrent_seeders: None,
                     sources: sources.clone(),
                 })
         })
@@ -926,6 +920,7 @@ fn load_local_remote_audiobooks(
                 size: file.size,
                 tags: file.tags,
                 local: true,
+                torrent_seeders: None,
                 sources: Vec::new(),
             };
             (file.file_id, track)
@@ -1019,6 +1014,7 @@ fn build_music_library(
             size: file.size,
             tags: file.tags,
             local: true,
+            torrent_seeders: None,
             sources: Vec::new(),
         })
         .collect::<Vec<_>>();
@@ -1077,6 +1073,7 @@ fn local_track(db_path: &Path, file_id: &str) -> Result<RemoteTrack, String> {
             size: file.size,
             tags: file.tags,
             local: true,
+            torrent_seeders: None,
             sources: Vec::new(),
         })
         .next()
@@ -1118,10 +1115,19 @@ fn load_remote_transfers(db_path: &Path) -> Result<Vec<RemoteTransfer>, String> 
     Ok(load_transfers(&db)?
         .into_iter()
         .map(|transfer| RemoteTransfer {
-            completed_track: if transfer.file_id.starts_with("btih:") && transfer.status == "Verified · Complete" {
-                db.query_row("SELECT file_id FROM files WHERE path=?", [&transfer.destination], |r| r.get::<_, String>(0))
-                    .ok().and_then(|id| local_track(db_path, &id).ok())
-            } else { None },
+            completed_track: if transfer.file_id.starts_with("btih:")
+                && transfer.status == "Verified · Complete"
+            {
+                db.query_row(
+                    "SELECT file_id FROM files WHERE path=?",
+                    [&transfer.destination],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .and_then(|id| local_track(db_path, &id).ok())
+            } else {
+                None
+            },
             id: transfer.id.to_string(),
             file_id: transfer.file_id,
             filename: transfer.filename,
@@ -1275,9 +1281,15 @@ mod tests {
         assert_eq!(slots.available_permits(), 0);
         tokio::time::timeout(Duration::from_secs(2), async {
             for request in requests {
-                assert!(request.await.unwrap().unwrap_err().contains("stopped reading"));
+                assert!(request
+                    .await
+                    .unwrap()
+                    .unwrap_err()
+                    .contains("stopped reading"));
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert_eq!(slots.available_permits(), 32);
         drop(readers);
     }
@@ -1290,7 +1302,9 @@ mod tests {
             reader.read_to_end(&mut bytes).await.unwrap();
             bytes
         });
-        write_with_timeout(&mut writer, b"complete response", Duration::from_secs(1)).await.unwrap();
+        write_with_timeout(&mut writer, b"complete response", Duration::from_secs(1))
+            .await
+            .unwrap();
         drop(writer);
         assert_eq!(received.await.unwrap(), b"complete response");
     }
@@ -1310,8 +1324,11 @@ mod tests {
         }
         assert!(check_request_permission(
             true,
-            &ClientRequest::FetchAudio { file_id: "a".repeat(64) }
-        ).is_ok());
+            &ClientRequest::FetchAudio {
+                file_id: "a".repeat(64)
+            }
+        )
+        .is_ok());
         assert!(check_request_permission(
             true,
             &ClientRequest::Library {

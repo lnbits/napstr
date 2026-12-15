@@ -22,9 +22,10 @@ mod mobile;
 mod network;
 mod player;
 mod protocol;
+mod public_text;
 mod tor;
-mod transfer;
 mod torrent;
+mod transfer;
 
 const HASH_BUFFER_SIZE: usize = 256 * 1024;
 const MAX_INDEX_ERRORS: usize = 100;
@@ -102,6 +103,10 @@ struct Settings {
     torrents_enabled: bool,
     #[serde(default = "torrent::default_endpoint")]
     torrent_endpoint: String,
+    #[serde(default)]
+    torrent_seeding: Option<bool>,
+    #[serde(default)]
+    torrent_bypass_vpn: Option<bool>,
     napstr_folder: String,
     nostr_relays: String,
     display_name: String,
@@ -284,6 +289,8 @@ fn initialise_database(path: &Path, app_data: &Path) -> Result<(), String> {
         ("shared_folder", downloads.clone()),
         ("torrents_enabled", "true".to_string()),
         ("torrent_endpoint", torrent::default_endpoint()),
+        ("torrent_seeding", "true".into()),
+        ("torrent_bypass_vpn", "false".into()),
         ("nostr_relays", DEFAULT_NOSTR_RELAYS.to_string()),
         ("display_name", "napstr-user".to_string()),
         (
@@ -301,7 +308,10 @@ fn initialise_database(path: &Path, app_data: &Path) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
     }
     connection
-        .execute("UPDATE settings SET value='true' WHERE key='torrents_enabled' AND value=''", [])
+        .execute(
+            "UPDATE settings SET value='true' WHERE key='torrents_enabled' AND value=''",
+            [],
+        )
         .map_err(|error| error.to_string())?;
     connection
         .execute("DELETE FROM settings WHERE key='download_folder'", [])
@@ -363,6 +373,8 @@ fn load_settings(connection: &Connection) -> Result<Settings, String> {
     Ok(Settings {
         torrents_enabled: get_setting(connection, "torrents_enabled")? == "true",
         torrent_endpoint: get_setting(connection, "torrent_endpoint")?,
+        torrent_seeding: Some(get_setting(connection, "torrent_seeding")? == "true"),
+        torrent_bypass_vpn: Some(get_setting(connection, "torrent_bypass_vpn")? == "true"),
         napstr_folder: get_setting(connection, "shared_folder")?,
         nostr_relays: get_setting(connection, "nostr_relays")?,
         display_name: get_setting(connection, "display_name")?,
@@ -928,16 +940,7 @@ pub(crate) fn upsert_verified_file(
     Ok(())
 }
 
-fn supported_audio_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|value| value.to_str())
-        .is_some_and(|extension| {
-            matches!(
-                extension.to_ascii_lowercase().as_str(),
-                "mp3" | "flac" | "wav" | "ogg" | "opus"
-            )
-        })
-}
+use public_text::supported_audio_path;
 
 fn record_index_error(report: &mut IndexReport, message: String) {
     report.error_count += 1;
@@ -1307,9 +1310,11 @@ fn start_folder_watcher(
         .spawn(move || {
             while let Ok(event) = event_rx.recv() {
                 let Ok(event) = event else { continue };
-                let staging_event = !event.paths.is_empty() && event.paths.iter().all(|path| {
-                    path.components().any(|part| torrent::staging_name(part.as_os_str()))
-                });
+                let staging_event = !event.paths.is_empty()
+                    && event.paths.iter().all(|path| {
+                        path.components()
+                            .any(|part| torrent::staging_name(part.as_os_str()))
+                    });
                 if matches!(event.kind, EventKind::Access(_)) || staging_event {
                     continue;
                 }
@@ -1535,8 +1540,22 @@ async fn save_settings(
             || get_setting(&connection, "profile_picture")? != settings.profile_picture;
         // Folder changes belong to set_napstr_folder, which also updates the
         // watcher and index. An older settings snapshot must not undo them.
-        let transaction = connection.unchecked_transaction().map_err(|e| e.to_string())?;
+        let transaction = connection
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
         torrent::set_endpoint(&transaction, &settings.torrent_endpoint)?;
+        for (key, enabled) in [
+            ("torrent_seeding", settings.torrent_seeding),
+            ("torrent_bypass_vpn", settings.torrent_bypass_vpn),
+        ] {
+            let Some(enabled) = enabled else { continue };
+            transaction
+                .execute(
+                    "UPDATE settings SET value=? WHERE key=?",
+                    params![enabled.to_string(), key],
+                )
+                .map_err(|e| e.to_string())?;
+        }
         for (key, value) in [
             ("nostr_relays", settings.nostr_relays),
             ("display_name", settings.display_name),
@@ -1566,6 +1585,7 @@ async fn save_settings(
         }
         (snapshot(&connection)?, relays_changed)
     };
+    state.network.torrents.refresh_seeds().await;
     if relays_changed && state.network.status().await?.connected {
         state.network.restart().await?;
     }
@@ -1604,7 +1624,12 @@ fn unique_destination(folder: &Path, filename: &str) -> PathBuf {
 #[tauri::command]
 async fn remove_transfer(id: i64, state: State<'_, AppState>) -> Result<(), String> {
     if id < 0 {
-        state.network.transfers().remove_downloads(Some(id.checked_neg().ok_or("Invalid transfer ID")?)).await?;
+        state
+            .network
+            .transfers()
+            .remove_downloads(Some(id.checked_neg().ok_or("Invalid transfer ID")?))
+            .await?;
+        state.network.torrents.refresh_seeds().await;
     } else {
         open_db(&state)?
             .execute("DELETE FROM transfers WHERE id = ?1", [id])
@@ -1616,7 +1641,10 @@ async fn remove_transfer(id: i64, state: State<'_, AppState>) -> Result<(), Stri
 #[tauri::command]
 async fn clear_all_transfers(state: State<'_, AppState>) -> Result<(), String> {
     state.network.transfers().remove_downloads(None).await?;
-    open_db(&state)?.execute("DELETE FROM transfers", []).map_err(|error| error.to_string())?;
+    state.network.torrents.refresh_seeds().await;
+    open_db(&state)?
+        .execute("DELETE FROM transfers", [])
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -2050,13 +2078,48 @@ async fn send_track_discussion_message(
 }
 
 #[tauri::command]
+fn torrent_network_available(state: State<'_, AppState>) -> bool {
+    state.network.torrents.network_available()
+}
+
+#[tauri::command]
 fn set_torrents_enabled(enabled: bool, state: State<'_, AppState>) -> Result<(), String> {
+    if enabled && !state.network.torrents.network_available() {
+        return Err("Torrent networking is unavailable".into());
+    }
     torrent::set_enabled(&open_db(&state)?, enabled)
 }
 
 #[tauri::command]
-async fn search_torrents(query: String, state: State<'_, AppState>) -> Result<Vec<torrent::Hit>, String> {
-    state.network.torrents.search(&query).await.map_err(|e| e.to_string())
+async fn torrent_tracks(
+    file_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<torrent::Track>, String> {
+    match file_id {
+        Some(id) => state
+            .network
+            .torrents
+            .tracks(&id)
+            .await
+            .map_err(|e| e.to_string()),
+        None => {
+            state.network.torrents.cancel_preview();
+            Ok(Vec::new())
+        }
+    }
+}
+
+#[tauri::command]
+async fn search_torrents(
+    query: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<torrent::Hit>, String> {
+    state
+        .network
+        .torrents
+        .search(&query)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2082,7 +2145,10 @@ async fn create_mobile_pairing(
     stream_only: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<mobile::MobilePairingOffer, String> {
-    state.mobile.create_pairing(stream_only.unwrap_or(false)).await
+    state
+        .mobile
+        .create_pairing(stream_only.unwrap_or(false))
+        .await
 }
 
 #[tauri::command]
@@ -2194,6 +2260,7 @@ pub fn run() {
             let network =
                 network::NetworkService::new(db_path.clone(), transfers, app.handle().clone());
             tauri::async_runtime::spawn(network.torrents.clone().dispatch(network.clone()));
+            tauri::async_runtime::spawn(network.torrents.clone().seed_library());
             let mobile =
                 mobile::MobileService::new(db_path.clone(), app_data.clone(), network.clone())?;
             let scan_lock = Arc::new(Mutex::new(()));
@@ -2307,8 +2374,10 @@ pub fn run() {
             get_track_discussion_messages,
             send_track_discussion_message,
             request_network_download,
+            torrent_network_available,
             set_torrents_enabled,
             search_torrents,
+            torrent_tracks,
             mobile_status,
             create_mobile_pairing,
             revoke_mobile_device,

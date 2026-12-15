@@ -6,7 +6,6 @@ use std::{
 };
 
 const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
-const MAX_PUBLIC_METADATA_CHARS: usize = 256;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AudioMetadata {
@@ -101,33 +100,7 @@ fn first_safe_metadata_value<'a>(
         .unwrap_or_default()
 }
 
-pub(crate) fn sanitise_public_text(value: &str) -> String {
-    value
-        .chars()
-        .map(|character| {
-            if character.is_control()
-                || matches!(
-                    character,
-                    '\u{061c}'
-                        | '\u{200e}'
-                        | '\u{200f}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}'
-                )
-            {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(MAX_PUBLIC_METADATA_CHARS)
-        .collect()
-}
+pub(crate) use crate::public_text::sanitise_public_text;
 
 fn validate_mp3(file: &mut File, size: u64) -> Result<AudioInfo, String> {
     let mut first = [0u8; 10];

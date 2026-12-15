@@ -91,6 +91,7 @@ fn remote_book(event: &Event) -> Option<RemoteAudiobook> {
                 size: chapter.size,
                 tags: "audiobook".into(),
                 local: false,
+                torrent_seeders: None,
                 sources: vec![source.clone()],
             })
             .collect(),

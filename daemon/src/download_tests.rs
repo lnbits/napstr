@@ -28,6 +28,7 @@ fn fixture() -> (tempfile::TempDir, Arc<Downloads>, Job) {
         size: 48,
         tags: String::new(),
         local: false,
+        torrent_seeders: None,
         sources: vec![],
     };
     let job = Job {

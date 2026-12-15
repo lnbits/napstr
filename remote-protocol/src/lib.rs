@@ -69,6 +69,9 @@ pub struct RemoteTrack {
     pub tags: String,
     pub local: bool,
     pub sources: Vec<RemoteSource>,
+    /// The provider's swarm count for a torrent; sources are Napstr peers only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torrent_seeders: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -211,6 +214,22 @@ pub enum ServerResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn torrent_seeder_counts_survive_the_wire_and_are_optional_for_older_hosts() {
+        let mut json = serde_json::json!({
+            "fileId": "btih:fixture", "filename": "album", "title": "album", "artist": "",
+            "album": "", "format": "BitTorrent", "mime": "", "size": 42, "tags": "",
+            "local": false, "sources": []
+        });
+        let legacy: RemoteTrack = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(legacy.torrent_seeders, None);
+        assert_eq!(serde_json::to_value(legacy).unwrap(), json);
+        json["torrentSeeders"] = 13.into();
+        let track: RemoteTrack = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(track.torrent_seeders, Some(13));
+        assert_eq!(serde_json::to_value(track).unwrap(), json);
+    }
 
     #[test]
     fn older_pairing_and_status_messages_keep_full_access() {

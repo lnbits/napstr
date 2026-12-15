@@ -1,4 +1,6 @@
 // Compile the existing core directly, without a dependency on the desktop.
+#[path = "../../src-tauri/src/public_text.rs"]
+mod public_text;
 #[path = "../../src-tauri/src/audio.rs"]
 mod audio;
 mod config;

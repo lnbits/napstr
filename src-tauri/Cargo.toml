@@ -1,5 +1,6 @@
 [package]
 name = "napstr"
+default-run = "napstr"
 version = "0.1.0"
 description = "Private audio sharing over Nostr and Tor"
 authors = ["Napstr contributors"]
@@ -14,21 +15,28 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 name = "napstr"
 path = "src/main.rs"
 
+[[bin]]
+name = "napstr-torrent-worker"
+path = "src/torrent_worker.rs"
+test = false
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
 anyhow = "1"
-librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"] }
+base64 = "0.22"
+napstr-rasterbar = { path = "rasterbar" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 tempfile = "3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+webpki-roots = "1"
 tauri-plugin-os = "2"
 tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-dialog = { version = "2", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 sha2 = "0.10"
 hex = "0.4"
 walkdir = "2"
@@ -48,3 +56,22 @@ lofty = "0.25.1"
 iroh = { version = "1.0.3", default-features = false, features = ["tls-ring", "portmapper"] }
 napstr-remote-protocol = { path = "../remote-protocol" }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
+seccompiler = "0.5"
+
+[target.'cfg(windows)'.dependencies]
+hyper = { version = "1", features = ["client","http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+url = "2"
+http-body-util = "0.1"
+tokio-rustls = "0.26"
+bytes = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[[test]]
+name = "torrent_sandbox"
+harness = false

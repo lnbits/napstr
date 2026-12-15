@@ -26,6 +26,7 @@
           file
           tor
           zenity
+          cmake
           pkg-config
           dbus
           gtk3

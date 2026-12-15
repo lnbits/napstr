@@ -282,6 +282,12 @@ for (const app of ['napstr', 'napstrfy']) {
       await expect(page.locator('html')).toHaveAttribute('lang', code);
       await expect(page.locator('html')).toHaveAttribute('dir', direction(code));
       await expect(page.locator('.language-select > span')).toHaveText(catalogs[code].Language);
+      if (app === 'napstr') {
+        await expect(page.getByRole('group', { name: catalogs[code]['Nostr relays'], exact: true })).toBeVisible();
+        await expect(page.getByRole('checkbox', { name: catalogs[code]['Bypass VPN check'], exact: true })).toBeVisible();
+      } else {
+        await expect(page.getByRole('button', { name: catalogs[code]['Unpair device'], exact: true })).toBeVisible();
+      }
       if (['ar', 'ur', 'hi', 'bn', 'zh'].includes(code)) {
         await page.evaluate(() => document.fonts.ready);
         expect(await page.evaluate(() => [...document.fonts].some((font) => font.family.startsWith('Noto Sans') && font.status === 'loaded'))).toBe(true);

@@ -1384,13 +1384,15 @@
         {#if loading && tracks.length === 0}<div class="loading-list"><i></i><span>{$t("Asking Napstr…")}</span></div>{/if}
         {#if !loading && !searchingNetwork && tracks.length === 0}<div class="empty-library"><img src={appIcon} alt="" /><h2>{showingLikedMusic ? $t("No liked tracks yet") : $t("No tracks found")}</h2><p>{showingLikedMusic ? $t("Tap the heart beside a song to keep it here.") : query ? $t("Try different words or clear the search.") : $t("Add music to your Napstr folder on the computer.")}</p></div>{/if}
         {#each tracks as track (track.fileId)}
+          {@const torrent = track.fileId.startsWith('btih:')}
+          {@const seeders = torrent ? track.torrentSeeders : track.sources.length}
           <div class:selected={selected?.fileId === track.fileId} class:remote={!track.local} class="track-row">
             <button class="track-open" disabled={status.streamOnly && !track.local} onclick={() => activateTrack(track)}>
               <TrackArtwork {track} />
               <span class="track-copy">
-                <strong>{track.fileId.startsWith('btih:') ? '☠ ' : ''}{title(track)}</strong>
+                <strong>{torrent ? '☠ ' : ''}{title(track)}</strong>
                 <small>{artist(track)}{track.album ? ` · ${track.album}` : ''}</small>
-                <span class="track-meta">{readableSize(track.size)}{#if track.fileId.startsWith('btih:')} · {'BitTorrent'}{:else if !track.local} · {track.sources.length} {track.sources.length === 1 ? $t("seeder") : $t("seeders")}{/if}</span>
+                <span class="track-meta">{readableSize(track.size)}{#if torrent}{' · BitTorrent'}{/if}{#if !track.local && seeders != null}{' · '}{seeders} {seeders === 1 ? $t("seeder") : $t("seeders")}{/if}</span>
               </span>
               <span class="track-action">{pending.has(track.fileId) ? '···' : track.local ? '⋮' : status.streamOnly ? $t("Unavailable") : '⇩'}</span>
             </button>
@@ -1559,9 +1561,9 @@
   <p class="connected-name">{status.desktopName || 'Napstr'}</p>
   <p>{status.connected ? $t("Connected") : $t("Offline")} · {status.streamOnly ? $t("Read-only access") : $t("Full access")}</p>
   <p>{$t("Napstr must stay running to browse and fetch audio. Cached music can play offline.")}</p>
-  <p>{$t("Disconnecting will require a new pairing code to connect again.")}</p>
+  <p>{$t("After unpairing, you’ll need a new pairing code to reconnect.")}</p>
   {/if}
-  <div class="dialog-actions">{#if status.paired}<button class="disconnect-button" onclick={forgetDesktop}>{$t("Disconnect")}</button>{/if}<button onclick={() => pairingDialog.close()}>{$t("Done")}</button></div>
+  <div class="dialog-actions">{#if status.paired}<button class="disconnect-button" onclick={forgetDesktop}>{$t("Unpair device")}</button>{/if}<button onclick={() => pairingDialog.close()}>{$t("Done")}</button></div>
 </dialog>
 
 <audio

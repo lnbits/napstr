@@ -709,6 +709,7 @@ fn remote_track(file: &SharedFile) -> RemoteTrack {
         size: file.size,
         tags: file.tags.into(),
         local: true,
+        torrent_seeders: None,
         sources: Vec::new(),
     }
 }

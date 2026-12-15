@@ -12,6 +12,7 @@ export type RemoteTrack = {
   tags: string;
   local: boolean;
   sources: RemoteSource[];
+  torrentSeeders?: number;
 };
 
 export type RemoteAudiobook = {

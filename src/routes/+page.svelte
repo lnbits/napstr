@@ -65,7 +65,7 @@
 
   type NativeFile = { fileId: string; filename: string; path: string; folder: string; size: number; format: string; status: string; title: string; artist: string; album: string; mime: string; license: string; description: string; tags: string };
   type NativeTransfer = { id: number; fileId: string; filename: string; size: number; progress: number; status: string; speed: string; destination: string };
-  type NativeSettings = { torrentsEnabled?: boolean; torrentEndpoint?: string; napstrFolder: string; nostrRelays: string; displayName: string; profileAbout: string; profilePicture: string };
+  type NativeSettings = { torrentsEnabled?: boolean; torrentEndpoint?: string; torrentSeeding?: boolean; torrentBypassVpn?: boolean; napstrFolder: string; nostrRelays: string; displayName: string; profileAbout: string; profilePicture: string };
   type AudiobookChapter = { position: number; fileId: string; filename: string; title: string; format: string; mime: string; size: number };
   type Audiobook = { audiobookId: string; title: string; author: string; narrator: string; totalSize: number; chapters: AudiobookChapter[]; sources: SourceDetail[]; local: boolean; localFolder: string };
   type Snapshot = { files: NativeFile[]; audiobooks: Audiobook[]; transfers: NativeTransfer[]; settings: NativeSettings; indexedBytes: number; native: boolean };
@@ -124,8 +124,41 @@
   let desktopRuntime = false;
   let nativeReady = false;
   let torrentEnabled = true;
+  let torrentNetworkAvailable = false;
+  async function refreshTorrentNetwork() {
+    const active = await invoke<boolean>('torrent_network_available').catch(() => false);
+    if (torrentNetworkAvailable && !active) {
+      results = results.filter((item) => !isTorrent(item.fileId));
+      resultPage = Math.min(resultPage, resultPageCount() - 1);
+      reconcileResultSelection();
+    }
+    torrentNetworkAvailable = active;
+  }
   let torrentEndpoint = 'https://apibay.org/q.php';
   let torrentSaving = false;
+  let torrentSeeding = true;
+  let torrentBypassVpn = false;
+  type TorrentTrack = { index: number; path: string; size: number; localId: string | null };
+  let albumTracks: TorrentTrack[] = [];
+  let albumLoading = false;
+  let albumError = '';
+  let previewGeneration = 0;
+
+  async function loadAlbumTracks(fileId: string) {
+    if (!torrentEnabled || !torrentNetworkAvailable) return;
+    const generation = ++previewGeneration;
+    albumError = '';
+    albumLoading = true;
+    try {
+      const tracks = await invoke<TorrentTrack[]>('torrent_tracks', { fileId });
+      if (generation === previewGeneration) albumTracks = tracks;
+    } catch (error) {
+      if (generation === previewGeneration) albumError = String(error);
+    } finally {
+      if (generation === previewGeneration) albumLoading = false;
+    }
+  }
+
 
   async function setTorrentEnabled(enabled: boolean) {
     torrentSaving = true;
@@ -440,7 +473,7 @@
     return items.slice().reverse().map((item) => {
       if (!paused && item.status === 'Queued' && available > 0) {
         available -= 1;
-        return { ...item, status: 'Starting download', speed: 'Connecting…' };
+        return { ...item, status: 'Starting download', speed: item.fileId.startsWith('btih:') ? 'Connecting… 0/0' : 'Connecting…' };
       }
       return item;
     }).reverse();
@@ -457,6 +490,9 @@
     if (downloadLibraryRefreshNeeded) {
       if (await refreshLocalLibrary()) downloadLibraryRefreshNeeded = false;
       if (generation !== downloadGeneration) return;
+      if (selected && isTorrent(selected.fileId) && albumTracks.length && completed.some((row) => row.fileId.split('/')[0] === selected?.fileId)) {
+        void loadAlbumTracks(selected.fileId);
+      }
       const latest = completed[0] ?? vanished.find((transfer) => isLocalFile(transfer.fileId));
       if (latest) activityMessage = msg("{p0} downloaded, verified, and ready to play", { p0: latest.name });
     }
@@ -841,6 +877,8 @@
   function applySnapshot(snapshot: Snapshot) {
     nativeReady = snapshot.native;
     torrentEnabled = snapshot.settings.torrentsEnabled ?? true;
+    torrentSeeding = snapshot.settings.torrentSeeding ?? true;
+    torrentBypassVpn = snapshot.settings.torrentBypassVpn ?? false;
     torrentEndpoint = snapshot.settings.torrentEndpoint ?? 'https://apibay.org/q.php';
     indexedBytes = snapshot.indexedBytes;
     napstrFolder = snapshot.settings.napstrFolder;
@@ -1109,7 +1147,15 @@
       resultSelectionAnchor = item?.fileId ?? null;
     }
     const changed = selected?.fileId !== item?.fileId;
+    const previousTorrent = selected && isTorrent(selected.fileId);
     selected = item;
+    if (changed) {
+      previewGeneration++;
+      albumTracks = [];
+      albumLoading = false;
+      albumError = '';
+      if (previousTorrent) void invoke('torrent_tracks', { fileId: null }).catch(() => {});
+    }
     if (changed || !preserveSelection) selectedSource = 0;
     if (!item || item.audiobook || isTorrent(item.fileId)) {
       trackDiscussionGeneration += 1;
@@ -1131,6 +1177,7 @@
     } else {
       selectResult(item);
     }
+    if (isTorrent(item.fileId) && !albumLoading && !albumTracks.length && selectedResultIds.size === 1) void loadAlbumTracks(item.fileId);
   }
 
   function reconcileResultSelection(forceSubscribe = false) {
@@ -1146,6 +1193,7 @@
   }
 
   function canDownloadResult(item: Result) {
+    if (isTorrent(item.fileId) && (!torrentEnabled || !torrentNetworkAvailable)) return false;
     if (item.audiobook) {
       return !item.audiobook.chapters.every((chapter) => isLocalFile(chapter.fileId))
         && item.audiobook.sources.length > 0
@@ -1444,7 +1492,7 @@
         return;
       }
       searchedQuery = trimmedQuery || (format === 'Audiobooks' ? 'All audiobooks' : 'All audio');
-      const torrentSearch = torrentEnabled && trimmedQuery && format !== 'Audiobooks' && !/^audiobooks?$/i.test(trimmedQuery)
+      const torrentSearch = torrentNetworkAvailable && torrentEnabled && trimmedQuery && format !== 'Audiobooks' && !/^audiobooks?$/i.test(trimmedQuery)
         ? invoke<TorrentHit[]>('search_torrents', { query: trimmedQuery }).then(
           (hits) => ({ hits, error: '' }), (error) => ({ hits: [] as TorrentHit[], error: String(error) }))
         : null;
@@ -1540,7 +1588,7 @@
             id: results.length + index + 1, name: hit.name, format: 'BitTorrent', size: readableSize(hit.size),
             sources: hit.seeders, speed: 'BitTorrent', length: '—', fileId: hit.fileId, artist: hit.uploader, remote: true
           }));
-        if (torrents.length) {
+        if (torrentNetworkAvailable && torrentEnabled && torrents.length) {
           results = [...results, ...torrents];
           resultsAreNetwork = true;
           activityMessage = msg("{p0} file IDs found", { p0: results.length });
@@ -2110,7 +2158,13 @@
   async function persistSettings() {
     if (!nativeReady) return;
     try {
-      applySnapshot(await invoke<Snapshot>('save_settings', { settings: { napstrFolder, nostrRelays, displayName, profileAbout, profilePicture, torrentEndpoint } }));
+      const settings = {
+        napstrFolder, nostrRelays, displayName, profileAbout, profilePicture,
+        torrentEndpoint, torrentSeeding,
+        torrentBypassVpn: activeView === 'Settings' ? torrentBypassVpn : undefined
+      };
+      applySnapshot(await invoke<Snapshot>('save_settings', { settings }));
+      await refreshTorrentNetwork();
       if (networkConnected) await invoke('publish_profile');
       activityMessage = networkConnected ? msg("Settings saved and profile published") : msg("Settings saved");
     } catch (error) { activityMessage = msg("Could not save settings: {p0}", { p0: String(error) }); }
@@ -2180,6 +2234,7 @@
     setTransferPaneHeight(Number.isFinite(savedTransferHeight) && savedTransferHeight > 0 ? savedTransferHeight : window.innerHeight < 700 ? 94 : 119);
     const clampTransferPane = () => setTransferPaneHeight(transferPaneHeight);
     window.addEventListener('resize', clampTransferPane);
+    void refreshTorrentNetwork();
     refreshSnapshot().then(connectNetwork);
     void getVersion()
       .then((version) => {
@@ -2253,6 +2308,7 @@
     window.addEventListener('focus', foregrounded);
     document.addEventListener('visibilitychange', foregrounded);
     const wakeTimer = window.setInterval(detectWake, 5000);
+    const vpnTimer = window.setInterval(refreshTorrentNetwork, 1500);
     let networkPollPending = false;
     const networkTimer = window.setInterval(async () => {
       if (!nativeReady || networkPollPending) return;
@@ -2307,6 +2363,7 @@
     return () => {
       destroyed = true;
       eventUnlisteners.forEach((unlisten) => unlisten());
+      clearInterval(vpnTimer);
       clearInterval(clockTimer);
       clearInterval(wakeTimer);
       clearInterval(networkTimer);
@@ -2406,8 +2463,8 @@
           <form class="search-form" onsubmit={(e) => { e.preventDefault(); search(); }}>
             <label for="search-query">{$t("Search:")}</label>
             <input id="search-query" bind:value={query} placeholder={$t("punk, rock, jazz, audiobook")} />
-            <label class="include-torrents" title={$t("BitTorrent connects directly to peers and exposes your IP address.")}>
-              <input type="checkbox" bind:checked={torrentEnabled} disabled={!nativeReady || torrentSaving || searchAction !== null} onchange={(event) => void setTorrentEnabled(event.currentTarget.checked)} />
+            <label class="include-torrents" title={torrentNetworkAvailable ? $t("BitTorrent connects directly to peers and exposes your IP address.") : $t("Torrent networking is unavailable. Check your connection and the VPN setting under Torrents.")}>
+              <input type="checkbox" checked={torrentNetworkAvailable && torrentEnabled} disabled={!torrentNetworkAvailable || !nativeReady || torrentSaving || searchAction !== null} onchange={(event) => void setTorrentEnabled(event.currentTarget.checked)} />
               {$t("(inc torrents)")}
             </label>
             <label for="format">{$t("File type:")}</label>
@@ -2470,7 +2527,31 @@
               {:else if isTorrent(selected.fileId)}
                 <div class="selected-file"><div class="large-file-icon">☠</div><div><strong>{selected.name}</strong><span>{selected.artist} · {selected.size}</span></div></div>
                 <p class="privacy-note">{$t("BitTorrent connects directly to peers and exposes your IP address.")}</p>
-                <button class="classic-button primary" onclick={() => startDownload()} disabled={!canDownloadResult(selected)}>{$t("⇩ Download")}</button>
+                <div class="detail-actions"><button class="classic-button primary" onclick={() => startDownload()} disabled={!canDownloadResult(selected) || (albumTracks.length > 0 && albumTracks.every((track) => track.localId))}>⇩ {$t("Download album")}</button></div>
+                {#if albumLoading && !albumTracks.length}
+                  <p class="album-message" role="status">{$t("Finding album tracks…")}</p>
+                {:else if !albumTracks.length && !albumError}
+                  <button class="classic-button" onclick={() => selected && loadAlbumTracks(selected.fileId)}>{$t("Show tracks")}</button>
+                {:else if albumError}
+                  <p class="album-message" role="status">{albumError} <button class="classic-button" onclick={() => selected && loadAlbumTracks(selected.fileId)}>{$t("Retry")}</button></p>
+                {/if}
+                {#if albumTracks.length}
+                  <fieldset class="album-tracks"><legend>{$t("Tracks: {count}", { count: albumTracks.length })}</legend>
+                    {#each albumTracks as track (track.index)}
+                      {@const trackId = selected.fileId + '/' + track.index}
+                      {@const displayPath = track.path.replaceAll('\\', '/')}
+                      {@const busy = startingDownloads.has(trackId) || transfers.some((row) => (row.fileId === trackId || row.fileId === selected?.fileId) && isActiveTransfer(row))}
+                      <div class="album-track">
+                        <span><b>{displayPath.split('/').pop()}</b><small>{displayPath.includes('/') ? displayPath.slice(0, displayPath.lastIndexOf('/') + 1) + ' · ' : ''}{readableSize(track.size)}</small></span>
+                        {#if track.localId}
+                          <button class="classic-button" onclick={() => track.localId && playAudio(track.localId, track.path, playerMode, 'search')}>{$t("▶ Play")}</button>
+                        {:else}
+                          <button class="classic-button" disabled={busy || !nativeReady || clearingTransfers} onclick={() => selected && startDownload({ ...selected, fileId: trackId, name: track.path, size: readableSize(track.size) })}>{busy ? $t("Downloading…") : $t("⇩ Download")}</button>
+                        {/if}
+                      </div>
+                    {/each}
+                  </fieldset>
+                {/if}
               {:else if selected.audiobook}
                 <div class="selected-file audiobook-selected">
                   <div class="large-file-icon">▥</div>
@@ -2541,7 +2622,7 @@
             {/each}
             <table class="file-table download-table"><thead><tr><th>{$t("Download order")}</th><th>{$t("Progress")}</th><th>{$t("Size")}</th><th>{$t("Speed")}</th><th>{$t("Status")}</th><th></th></tr></thead><tbody>
               {#each transfers as transfer}
-                <tr class:transfer-complete={isCompleteTransfer(transfer)} ondblclick={() => { if (isCompleteTransfer(transfer)) playAudio(playableTransferId(transfer), transfer.name, playerMode, 'downloads'); }}><td><span class="download-arrow">{isCompleteTransfer(transfer) ? '▶' : '⇩'}</span>{transfer.name}</td><td><div class="progress" class:torrent-progress={isTorrent(transfer.fileId)}><span style={`width:${transfer.progress}%`}></span><b>{Math.round(transfer.progress)}%</b></div></td><td>{transfer.size}</td><td>{isCompleteTransfer(transfer) ? $t("Local") : transfer.speed}</td><td>{isCompleteTransfer(transfer) ? $t("Ready to play") : transfer.status}</td><td class="transfer-actions">{#if isCompleteTransfer(transfer)}<button class="classic-button transfer-play" onclick={(event) => { event.stopPropagation(); playAudio(playableTransferId(transfer), transfer.name, playerMode, 'downloads'); }} title={$t("Play verified audio")}>{$t("▶ Play")}</button>{/if}<button class="tiny-button" disabled={clearingTransfers || removingTransfers.has(transfer.id)} onclick={(event) => { event.stopPropagation(); removeTransfer(transfer.id); }} aria-label={$t("Remove transfer: {p0}", { p0: transfer.name })} title={$t("Cancel and clear entry; keep completed audio")}>×</button></td></tr>
+                <tr class:transfer-complete={isCompleteTransfer(transfer)} ondblclick={() => { if (isCompleteTransfer(transfer)) playAudio(playableTransferId(transfer), transfer.name, playerMode, 'downloads'); }}><td><span class="download-arrow">{isCompleteTransfer(transfer) ? '▶' : '⇩'}</span>{transfer.name}</td><td><div class="progress" class:torrent-progress={isTorrent(transfer.fileId)}><span style={`width:${transfer.progress}%`}></span><b>{Math.round(transfer.progress)}%</b></div></td><td>{transfer.size}</td><td title={isTorrent(transfer.fileId) && transfer.speed.startsWith('Connecting…') ? $t("Successful connections / connection attempts") : undefined}>{isCompleteTransfer(transfer) ? $t("Local") : transfer.speed}</td><td>{isCompleteTransfer(transfer) ? $t("Ready to play") : transfer.status}</td><td class="transfer-actions">{#if isCompleteTransfer(transfer)}<button class="classic-button transfer-play" onclick={(event) => { event.stopPropagation(); playAudio(playableTransferId(transfer), transfer.name, playerMode, 'downloads'); }} title={$t("Play verified audio")}>{$t("▶ Play")}</button>{/if}<button class="tiny-button" disabled={clearingTransfers || removingTransfers.has(transfer.id)} onclick={(event) => { event.stopPropagation(); removeTransfer(transfer.id); }} aria-label={$t("Remove transfer: {p0}", { p0: transfer.name })} title={$t("Cancel and clear entry; keep completed audio")}>×</button></td></tr>
               {/each}
             </tbody></table>
             {#if transfers.length === 0}<p class="empty-state compact">{$t("There are no downloads in the queue.")}</p>{/if}
@@ -2670,10 +2751,28 @@
         <section class="full-panel settings-view">
           <div class="panel-title"><span></span><b>{$t("Napstr Settings")}</b><span></span></div>
           <fieldset><legend>{$t("Language")}</legend><LanguageSelect /><small>{$t("Saved automatically on this device.")}</small></fieldset>
-          <fieldset><legend>{$t("Network")}</legend><label><input type="checkbox" checked disabled /> {$t("Connect automatically at startup")}</label><label>{$t("Nostr relays")} <input bind:value={nostrRelays} /></label><label>Tor <input value={$t("Bundled, managed automatically")} readonly /></label></fieldset>
-          <fieldset><legend>{'BitTorrent'}</legend><label>{$t("Torrent API endpoint")} <input type="url" bind:value={torrentEndpoint} /></label></fieldset>
-          <fieldset><legend>{$t("Files")}</legend><label>{$t("Downloads and shared audio")} <input value={napstrFolder} readonly /><button class="classic-button" onclick={chooseNapstrFolder}>{$t("Browse…")}</button></label><label>{$t("Transfer mode")} <select disabled><option>{$t("Whole file")}</option></select></label><label><input type="checkbox" checked disabled /> {$t("Downloaded audio is automatically shared")}</label><label><input type="checkbox" checked disabled /> {$t("Verify the complete file with SHA-256")}</label></fieldset>
-          <div class="settings-actions"><button class="classic-button primary" onclick={persistSettings}>{$t("OK")}</button><button class="classic-button" onclick={refreshSnapshot}>{$t("Cancel")}</button><button class="classic-button" onclick={persistSettings}>{$t("Apply")}</button></div>
+          <fieldset>
+            <legend>{$t("Nostr relays")}</legend>
+            <label>{$t("Relay URLs (comma-separated)")} <input bind:value={nostrRelays} /></label>
+            <small>{$t("Napstr connects to these relays at startup.")}</small>
+          </fieldset>
+          <fieldset>
+            <legend>{$t("Torrents")}</legend>
+            <label>{$t("Torrent search API URL")} <input type="url" bind:value={torrentEndpoint} /></label>
+            <label><input type="checkbox" bind:checked={torrentSeeding} /> {$t("Seed completed torrents while they are in the download queue")}</label>
+            <label><input type="checkbox" bind:checked={torrentBypassVpn} aria-describedby="vpn-bypass-help" /> {$t("Bypass VPN check")}</label>
+            <small id="vpn-bypass-help">{$t("Without a VPN, torrent search services and peers can see your public IP address.")}</small>
+          </fieldset>
+          <fieldset>
+            <legend>{$t("Downloads and sharing")}</legend>
+            <label>{$t("Shared audio folder")} <input value={napstrFolder} readonly /><button class="classic-button" onclick={chooseNapstrFolder}>{$t("Browse…")}</button></label>
+            <p>{$t("Downloaded audio is automatically shared")}</p>
+            <small>{$t("Napstr manages Tor automatically and verifies whole-file downloads from other Napstr users with SHA-256.")}</small>
+          </fieldset>
+          <div class="settings-actions">
+            <button class="classic-button primary" onclick={persistSettings}>{$t("Save changes")}</button>
+            <button class="classic-button" onclick={refreshSnapshot}>{$t("Discard changes")}</button>
+          </div>
         </section>
       {/if}
     </div>
@@ -2694,7 +2793,7 @@
           <div class="mini-row audiobook-mini-row"><span class="audiobook-glyph">▥</span><span class="mini-name">{book.title} {$t("· chapter")} {Math.min(book.nextIndex + 1, book.chapters.length)} {$t("of")} {book.chapters.length}</span><div class="progress"><span style={`width:${book.chapters.length ? (book.nextIndex / book.chapters.length) * 100 : 0}%`}></span></div><span class="mini-size">{readableSize(book.chapters.reduce((sum, chapter) => sum + chapter.size, 0))}</span><span class="mini-status">{$t("Book")}</span></div>
         {/each}
         {#each transfers as transfer}
-          <div class:transfer-complete={isCompleteTransfer(transfer)} class="mini-row">{#if isCompleteTransfer(transfer)}<button class="mini-play" onclick={() => playAudio(playableTransferId(transfer), transfer.name, playerMode, 'downloads')} title={$t("Play verified audio")}>▶</button>{:else}<span class="download-arrow">⇩</span>{/if}<span class="mini-name">{transfer.name}</span><div class="progress" class:torrent-progress={isTorrent(transfer.fileId)}><span style={`width:${transfer.progress}%`}></span></div><span class="mini-size">{transfer.size}</span><span class="mini-status" title={isCompleteTransfer(transfer) ? $t("Ready") : transfer.status}>{isCompleteTransfer(transfer) ? $t("Ready") : transfer.speed}</span><button class="tiny-button mini-cancel" onclick={() => removeTransfer(transfer.id)} disabled={clearingTransfers || removingTransfers.has(transfer.id)} aria-label={`${isActiveTransfer(transfer) ? 'Cancel download' : 'Clear entry'}: ${transfer.name}`} title={isActiveTransfer(transfer) ? $t("Cancel download and remove partial file") : $t("Clear entry; keep completed audio")}>×</button></div>
+          <div class:transfer-complete={isCompleteTransfer(transfer)} class="mini-row">{#if isCompleteTransfer(transfer)}<button class="mini-play" onclick={() => playAudio(playableTransferId(transfer), transfer.name, playerMode, 'downloads')} title={$t("Play verified audio")}>▶</button>{:else}<span class="download-arrow">⇩</span>{/if}<span class="mini-name">{transfer.name}</span><div class="progress" class:torrent-progress={isTorrent(transfer.fileId)}><span style={`width:${transfer.progress}%`}></span></div><span class="mini-size">{transfer.size}</span><span class="mini-status" title={isCompleteTransfer(transfer) ? $t("Ready") : isTorrent(transfer.fileId) && transfer.speed.startsWith('Connecting…') ? $t("Successful connections / connection attempts") : transfer.status}>{isCompleteTransfer(transfer) ? $t("Ready") : transfer.speed}</span><button class="tiny-button mini-cancel" onclick={() => removeTransfer(transfer.id)} disabled={clearingTransfers || removingTransfers.has(transfer.id)} aria-label={`${isActiveTransfer(transfer) ? 'Cancel download' : 'Clear entry'}: ${transfer.name}`} title={isActiveTransfer(transfer) ? $t("Cancel download and remove partial file") : $t("Clear entry; keep completed audio")}>×</button></div>
         {/each}
       </div>
     </section>
