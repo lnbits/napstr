@@ -103,6 +103,10 @@ fn main() -> anyhow::Result<()> {
     if std::env::args().any(|arg| arg == "--bootstrap") {
         std::process::exit(windows::launch(true, false));
     }
+    anyhow::ensure!(
+        !windows::confined(),
+        "An ordinary process passed the LPAC check"
+    );
     let root = tempfile::tempdir()?;
     let stage = root.path().join(".napstr-torrent-test");
     fs::create_dir(&stage)?;
@@ -114,7 +118,8 @@ fn main() -> anyhow::Result<()> {
         .output()?;
     anyhow::ensure!(
         output.status.success(),
-        "Windows sandbox fixture failed: {}",
+        "Windows sandbox fixture failed ({}): {}",
+        output.status,
         String::from_utf8_lossy(&output.stderr)
     );
     anyhow::ensure!(fs::read(stage.join("verified-track"))? == b"fixture");

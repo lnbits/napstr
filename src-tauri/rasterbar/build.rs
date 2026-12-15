@@ -22,6 +22,9 @@ fn main() {
             .define("static_runtime", "ON")
             .define("CMAKE_MSVC_RUNTIME_LIBRARY", "MultiThreaded");
     }
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("musl") {
+        config.define("NAPSTR_STATIC_CXX", "ON");
+    }
     let root = config
         .profile("Release")
         .define("CMAKE_INSTALL_LIBDIR", "lib")
@@ -50,6 +53,9 @@ fn main() {
             ] {
                 println!("cargo:rustc-link-lib={lib}");
             }
+        }
+        "linux" if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("musl") => {
+            println!("cargo:rustc-link-lib=static=stdc++")
         }
         _ => println!("cargo:rustc-link-lib=stdc++"),
     }

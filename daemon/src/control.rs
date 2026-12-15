@@ -25,6 +25,7 @@ use tokio::{
 enum Request {
     Pair { read_only: bool },
     Devices,
+    ClearFinishedTorrents,
     Revoke { endpoint_id: String },
 }
 
@@ -34,6 +35,7 @@ enum Response {
     Pairing(PairingOffer),
     Devices { devices: Vec<Device> },
     Revoked,
+    Cleared { count: usize },
     Error { message: String },
 }
 
@@ -48,7 +50,10 @@ impl Command {
         let Some(verb) = args.first().map(String::as_str) else {
             return Ok(None);
         };
-        if !matches!(verb, "pair" | "devices" | "revoke") {
+        if !matches!(
+            verb,
+            "pair" | "devices" | "revoke" | "clear-finished-torrents"
+        ) {
             return Ok(None);
         }
         let mut read_only = false;
@@ -78,6 +83,7 @@ impl Command {
         let request = match verb {
             "pair" => Request::Pair { read_only },
             "devices" => Request::Devices,
+            "clear-finished-torrents" => Request::ClearFinishedTorrents,
             "revoke" => Request::Revoke {
                 endpoint_id: endpoint_id.ok_or("revoke requires an Iroh endpoint ID")?,
             },
@@ -154,6 +160,9 @@ impl Command {
                         );
                     }
                 }
+                Response::Cleared { count } => {
+                    println!("Removed {count} finished torrent transfers")
+                }
                 Response::Revoked => println!("Device access revoked"),
                 _ => {}
             }
@@ -212,6 +221,7 @@ impl ControlSocket {
                         let request = timeout(Duration::from_secs(5), mobile::read_frame::<_, Request>(&mut socket)).await;
                         let result = match request {
                             Ok(Ok(Request::Pair { read_only })) => service.pair(read_only).await.map(Response::Pairing),
+                            Ok(Ok(Request::ClearFinishedTorrents)) => service.clear_finished_torrents().await.map(|count| Response::Cleared {count}),
                             Ok(Ok(Request::Devices)) => service.devices().map(|devices| Response::Devices { devices }),
                             Ok(Ok(Request::Revoke { endpoint_id })) => service.revoke(&endpoint_id).map(|_| Response::Revoked),
                             _ => Err("Invalid administration request".into()),

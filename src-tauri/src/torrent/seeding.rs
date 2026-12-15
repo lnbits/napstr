@@ -97,14 +97,7 @@ impl TorrentService {
         })?;
         for row in rows {
             let (hash, file) = row?;
-            if file.path.starts_with(&folder)
-                && file.path.canonicalize().is_ok_and(|p| p == file.path)
-                && file.path.metadata().is_ok_and(|meta| {
-                    meta.is_file()
-                        && meta.len() == file.size
-                        && crate::modified_ns(&meta) == file.modified
-                })
-            {
+            if download_files::current_library_file(&folder, &file.path, file.size, file.modified) {
                 result.entry(hash).or_insert_with(Vec::new).push(file);
             }
         }
@@ -185,4 +178,5 @@ impl TorrentService {
 }
 
 #[cfg(test)]
+#[path = "seeding/tests.rs"]
 mod tests;

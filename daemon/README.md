@@ -3,11 +3,10 @@
 `napstrd` is a separate, foreground Linux music seeder. It recursively indexes
 your music folder, publishes Napstr catalogue and availability events on Nostr,
 and answers encrypted download requests with private Tor transfers. It needs
-neither a desktop session nor an audio device. The desktop and phone builds are
-unchanged. Napstrfy can pair over Iroh to browse, play, and cache music and
+neither a desktop session nor an audio device. Napstrfy can pair over Iroh to browse, play, and cache music and
 audiobooks.
 Full-access devices can also search Nostr and request verified Tor downloads
-onto the VPS. Files under `Audiobooks` are grouped for the companion using the
+onto the VPS. With a supported VPN on the VPS they can also search trusted/VIP music torrents, see provider seeder counts and queue downloads on the VPS. Files under `Audiobooks` are grouped for the companion using the
 same folder and chapter-order conventions as the desktop. Public Nostr
 publication still shares those chapters as individual files.
 
@@ -23,9 +22,9 @@ sha256sum --check napstrd_*.tar.gz.sha256
 tar -xzf napstrd_<version>_linux_x86_64.tar.gz
 cd napstrd_<version>_linux_x86_64
 sudo apt-get update
-sudo apt-get install -y tor ca-certificates
+sudo apt-get install -y tor iproute2 ca-certificates
 sudo useradd --system --user-group --home-dir /var/lib/napstrd --shell /usr/sbin/nologin napstrd
-sudo install -m 755 napstrd /usr/local/bin/napstrd
+sudo install -m 755 napstrd napstr-torrent-worker /usr/local/bin/
 sudo install -o napstrd -g napstrd -m 700 -d /var/lib/napstrd
 sudo install -o napstrd -g napstrd -m 750 -d /srv/napstr/music
 sudo install -o root -g root -m 600 napstrd.env.example /etc/napstrd.env
@@ -74,8 +73,8 @@ desktop app. Public Napstr peer transfers always use Tor. Paired Napstrfy
 connections use encrypted Iroh, with the same direct/relay connectivity as the
 desktop; Iroh audio is not routed through Tor.
 
-On updates, stop the service, replace `/usr/local/bin/napstrd` with the verified
-binary, and start it again. Preserve `/var/lib/napstrd` and `/etc/napstrd.env`.
+On updates, stop the service, replace both executables in `/usr/local/bin` with the verified
+release versions, and start it again. Preserve `/var/lib/napstrd` and `/etc/napstrd.env`.
 
 ## Connect Napstrfy over Iroh
 
@@ -126,6 +125,14 @@ adding files to the library, and resume queued work with fresh requests after a
 restart. The queue keeps up to 200 transfers. Optional audiobook destinations
 stay inside `Audiobooks/`; source filenames never select arbitrary paths.
 
+## Torrent downloads on a VPS
+
+The daemon owns the queue. Once a paired full-access phone requests a torrent, it can disconnect. The VPS verifies the audio, imports the tracks into its music folder, and publishes them through its normal Napstr catalogue. The two download slots are shared with Tor downloads.
+
+Torrent searches, downloads and seeding use the isolated libtorrent-rasterbar worker. It needs Linux Landlock ABI 3 and seccomp. For automatic VPN detection, route outbound IPv4 through an active WireGuard, XFRM or OpenVPN DCO interface on the VPS. Generic TUN devices also need an active matching NetworkManager VPN profile. A VPN on the phone does not cover the VPS. If an upstream router or container handles the VPN, the VPS may see only Ethernet. Setting `NAPSTR_TORRENT_BYPASS_VPN=true` explicitly permits the detected ordinary route, exposing that route's public IP to peers. With the default settings, queued downloads wait when the VPN becomes unavailable.
+
+Seeding is enabled for completed torrents while their entries remain in the torrent queue. The daemon retains up to 200 torrent entries and evicts finished entries as space is needed. Run `sudo -u napstrd napstrd clear-finished-torrents` to clear finished torrent entries and stop their seeding. The imported audio stays in the Napstr library. Set `NAPSTR_TORRENT_SEEDING=false` to disable BitTorrent seeding entirely. Restart the service after editing its environment.
+
 ## Environment
 
 | Variable | Default | Meaning |
@@ -135,6 +142,10 @@ stay inside `Audiobooks/`; source filenames never select arbitrary paths.
 | `NAPSTR_DATA_DIR` | `/var/lib/napstrd` | Private writable state and temporary transfer storage |
 | `NAPSTR_RELAYS` | Napstr's default relay list | Comma-separated `wss://` URLs |
 | `NAPSTR_SCAN_INTERVAL` | `60` | Seconds between scans; range 10–86400 |
+| `NAPSTR_TORRENTS_ENABLED` | `true` | Allow torrent search, downloading and seeding |
+| `NAPSTR_TORRENT_SEEDING` | `true` | Seed completed torrents retained in the queue |
+| `NAPSTR_TORRENT_BYPASS_VPN` | `false` | Permit torrent networking through the ordinary route |
+| `NAPSTR_TORRENT_ENDPOINT` | `https://apibay.org/q.php` | Compatible music search API |
 | `NAPSTR_TOR_PATH` | `tor` on `PATH` | Path to the Tor executable |
 
 State and music directories must be separate and cannot contain each other.
@@ -166,11 +177,12 @@ folder until verification completes.
 
 ## Build and release
 
-From the repository root, with a recent stable Rust toolchain (at least Rust 1.91):
+From the repository root, with a stable Rust toolchain, CMake, Git and a C++17 compiler:
 
 ```bash
 cargo test --manifest-path daemon/Cargo.toml --locked
-cargo build --manifest-path daemon/Cargo.toml --release --locked
+cargo build --manifest-path daemon/Cargo.toml --release --locked -p napstrd
+cargo build --manifest-path daemon/Cargo.toml --release --locked -p napstr-torrent-worker
 ./daemon/target/release/napstrd --help
 ```
 

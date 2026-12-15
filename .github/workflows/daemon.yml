@@ -19,7 +19,16 @@ on:
       - 'daemon/**'
       - 'remote-protocol/**'
       - 'src-tauri/src/audio.rs'
+      - 'src-tauri/src/download_files.rs'
+      - 'src-tauri/src/torrent.rs'
+      - 'src-tauri/src/torrent/**'
+      - 'src-tauri/src/torrent_worker.rs'
+      - 'src-tauri/rasterbar/**'
+      - 'src-tauri/tests/torrent_sandbox.rs'
+      - 'src-tauri/tests/fixtures/**'
+      - 'src-tauri/resources/licenses/**'
       - 'src-tauri/src/protocol.rs'
+      - 'src-tauri/src/public_text.rs'
       - 'src-tauri/src/tor.rs'
       - '.github/workflows/daemon.yml'
       - '.github/workflows/release.yml'
@@ -44,11 +53,6 @@ jobs:
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
     runs-on: ${{ matrix.runner }}
-    env:
-      CC_x86_64_unknown_linux_musl: musl-gcc
-      CC_aarch64_unknown_linux_musl: musl-gcc
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
     steps:
       - uses: actions/checkout@v7
         with:
@@ -72,18 +76,38 @@ jobs:
         with:
           targets: ${{ matrix.target }}
           components: rustfmt
-      - name: Install static build dependencies
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: daemon
-          key: daemon-${{ matrix.target }}
       - name: Check daemon formatting
         run: rustfmt --edition 2021 --check --config skip_children=true daemon/src/*.rs daemon/tests/*.rs
-      - name: Test daemon and reused core modules
-        run: cargo test --manifest-path daemon/Cargo.toml --locked --target '${{ matrix.target }}'
-      - name: Build standalone static binary
-        run: cargo build --manifest-path daemon/Cargo.toml --locked --release --target '${{ matrix.target }}'
+      - name: Build native static daemon, worker and test executables
+        env:
+          DAEMON_TARGET: ${{ matrix.target }}
+        run: |
+          # Native musl C++ and libstdc++ are needed for rasterbar on both architectures.
+          docker run --rm -v "$PWD:$PWD" -w "$PWD" -e DAEMON_TARGET -e NAPSTR_DAEMON_VERSION rust:alpine sh -ec '
+            apk add --no-cache bash build-base cmake git linux-headers perl
+            export RUSTFLAGS="-C target-feature=+crt-static"
+            for package in napstrd napstr-torrent-worker; do
+              cargo build --manifest-path daemon/Cargo.toml --release --locked -p "$package" --bins --target "$DAEMON_TARGET"
+              cargo test --manifest-path daemon/Cargo.toml --release --locked -p "$package" --target "$DAEMON_TARGET" --no-run --message-format=json >> daemon/target/test-executables.json
+            done
+          '
+      - name: Run daemon and confined transfer tests on the native runner
+        run: |
+          jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' daemon/target/test-executables.json > "$RUNNER_TEMP/napstrd-tests"
+          grep -q '/torrent_sandbox-' "$RUNNER_TEMP/napstrd-tests"
+          while IFS= read -r test_binary; do "$test_binary"; done < "$RUNNER_TEMP/napstrd-tests"
+      - name: Verify Napstrfy torrent requests against the packaged daemon worker
+        env:
+          DAEMON_TARGET: ${{ matrix.target }}
+        run: |
+          stage="$(mktemp -d)"
+          cp "$(grep '/napstrd-[a-f0-9]*$' "$RUNNER_TEMP/napstrd-tests")" "$stage/daemon-tests"
+          cp "daemon/target/$DAEMON_TARGET/release/napstr-torrent-worker" "$stage/"
+          sudo unshare --net sh -ec '
+            ip link set lo up
+            ip route add default dev lo
+            exec "$1" --exact --ignored mobile::tests::paired_phone_queues_trusted_torrent_on_daemon
+          ' sh "$stage/daemon-tests"
       - name: Smoke test and package
         env:
           DAEMON_TARGET: ${{ matrix.target }}
@@ -92,10 +116,14 @@ jobs:
           binary="daemon/target/$DAEMON_TARGET/release/napstrd"
           "$binary" --help
           test "$("$binary" --version)" = "napstrd $NAPSTR_DAEMON_VERSION"
-          if readelf -l "$binary" | grep -q INTERP; then
-            echo 'The daemon must not require a dynamic loader' >&2
-            exit 1
-          fi
+          worker="$(dirname "$binary")/napstr-torrent-worker"
+          "$worker" --check-sandbox
+          for executable in "$binary" "$worker"; do
+            if readelf -l "$executable" | grep -q INTERP; then
+              echo "$executable requires a dynamic loader" >&2
+              exit 1
+            fi
+          done
           bash daemon/package.sh "$binary" "$NAPSTR_DAEMON_VERSION" "$DAEMON_ARCH" dist
           (cd dist && sha256sum --check -- *.sha256)
       - uses: actions/upload-artifact@v4

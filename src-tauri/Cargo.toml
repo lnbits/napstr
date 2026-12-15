@@ -24,6 +24,7 @@ test = false
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+url = "2"
 anyhow = "1"
 base64 = "0.22"
 napstr-rasterbar = { path = "rasterbar" }
@@ -64,7 +65,6 @@ seccompiler = "0.5"
 [target.'cfg(windows)'.dependencies]
 hyper = { version = "1", features = ["client","http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-url = "2"
 http-body-util = "0.1"
 tokio-rustls = "0.26"
 bytes = "1"

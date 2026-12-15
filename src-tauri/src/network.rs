@@ -1,3 +1,6 @@
+use crate::download_files::{
+    active_download_count, DOWNLOAD_QUEUED, DOWNLOAD_RESTART_PENDING, MAX_ACTIVE_DOWNLOADS,
+};
 use crate::transfer::{DownloadOffer, TransferService};
 use ::rand::seq::SliceRandom;
 use chrono::Utc;
@@ -34,11 +37,8 @@ const TROLLBOX_CACHE_LIMIT: usize = 200;
 const PUBLIC_CHAT_PAGE_SIZE: usize = 100;
 const LIVE_NOSTR_EVENT_LIMIT: usize = 35_000;
 const MAX_SEEDER_CANDIDATES: usize = 3;
-const DOWNLOAD_QUEUED: &str = "Queued";
-pub(crate) const MAX_ACTIVE_DOWNLOADS: usize = 2;
 pub(crate) const DOWNLOAD_WAITING_FALLBACK: &str = "Waiting for another seeder";
 const DOWNLOAD_REQUESTED: &str = "Requesting Tor seeders";
-const DOWNLOAD_RESTART_PENDING: &str = "Waiting to restart after reconnect";
 const DOWNLOAD_RESTART_REQUESTED: &str = "Restarting · requesting fresh Tor seeders";
 const DOWNLOAD_OFFER_TIMEOUT: Duration = Duration::from_secs(120);
 const CATALOGUE_EVENT_PACE: Duration = Duration::from_millis(75);
@@ -2539,7 +2539,10 @@ impl NetworkService {
         destination_folder: Option<String>,
     ) -> Result<String, String> {
         if file_id.starts_with("btih:") {
-            let request = self.torrents.enqueue(&file_id).map_err(|error| error.to_string())?;
+            let request = self
+                .torrents
+                .enqueue(&file_id)
+                .map_err(|error| error.to_string())?;
             let _ = self.app_handle.emit(TRANSFERS_CHANGED_EVENT, ());
             return Ok(request);
         }
@@ -3372,16 +3375,6 @@ pub(crate) fn download_accepts_offers(status: &str) -> bool {
     ) && !status.starts_with("Failed")
         && !status.starts_with("Refused")
         && !status.starts_with("All seeders refused")
-}
-
-// Count songs, including connection setup and paused transfers, rather than
-// individual seeder connections. Queued songs do not request expiring offers.
-pub(crate) fn active_download_count(connection: &Connection) -> Result<usize, String> {
-    connection.query_row(
-        "SELECT COUNT(*) FROM network_downloads WHERE status NOT IN (?1,?2,'Verified · Complete','Cancelled')
-         AND status NOT LIKE 'Failed%' AND status NOT LIKE 'Refused%' AND status NOT LIKE 'All seeders refused%'",
-        params![DOWNLOAD_QUEUED, DOWNLOAD_RESTART_PENDING], |row| row.get(0),
-    ).map_err(|error| error.to_string())
 }
 
 fn pending_downloads(connection: &Connection) -> Result<Vec<(String, String, bool)>, String> {
@@ -4932,5 +4925,14 @@ mod tests {
         assert_eq!(unwrapped.rumor.content, content);
         assert!(unwrapped.rumor.tags.expiration().is_some());
         assert!(Client::new(stranger).unwrap_gift_wrap(&gift).await.is_err());
+    }
+}
+
+impl crate::torrent::DownloadHost for NetworkService {
+    fn paused(&self) -> bool {
+        self.transfers().is_paused()
+    }
+    fn imported(self: &Arc<Self>, files: Vec<String>) {
+        self.queue_catalogue_files(files);
     }
 }

@@ -1,12 +1,30 @@
+[workspace]
+members = ["worker"]
+resolver = "2"
+
 [package]
 name = "napstrd"
+default-run = "napstrd"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.91"
 license = "MIT"
 description = "Headless Napstr music seeder for Linux servers"
 
+[lib]
+name = "napstrd_torrents"
+path = "src/torrents.rs"
+# Desktop unit tests cover the shared host internals. Daemon integration tests
+# exercise this library with the headless configuration and database.
+test = false
+doctest = false
+
 [dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = "0.4"
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+url = "2"
 hex = "0.4"
 iroh = { version = "=1.0.3", default-features = false, features = ["tls-ring", "portmapper"] }
 napstr-remote-protocol = { path = "../remote-protocol" }

@@ -19,6 +19,9 @@ trap 'rm -rf -- "$staging"' EXIT
 name="napstrd_${version}_linux_${arch}"
 mkdir -p "$staging/$name" "$output"
 install -m 755 "$binary" "$staging/$name/napstrd"
+install -m 755 "$(dirname -- "$binary")/napstr-torrent-worker" "$staging/$name/"
+mkdir -p "$staging/$name/licenses"
+install -m 644 "$source_dir"/../src-tauri/resources/licenses/*.txt "$staging/$name/licenses/"
 install -m 644 "$source_dir/README.md" "$source_dir/napstrd.service" "$source_dir/napstrd.env.example" "$source_dir/../LICENSE" "$staging/$name/"
 tar -czf "$output/$name.tar.gz" -C "$staging" "$name"
 (cd "$output" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")

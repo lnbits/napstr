@@ -1,6 +1,4 @@
 // Compile the existing core directly, without a dependency on the desktop.
-#[path = "../../src-tauri/src/public_text.rs"]
-mod public_text;
 #[path = "../../src-tauri/src/audio.rs"]
 mod audio;
 mod config;
@@ -11,6 +9,8 @@ mod mobile;
 mod network;
 #[path = "../../src-tauri/src/protocol.rs"]
 mod protocol;
+#[path = "../../src-tauri/src/public_text.rs"]
+mod public_text;
 mod server;
 #[allow(dead_code)]
 #[path = "../../src-tauri/src/tor.rs"]
@@ -35,6 +35,7 @@ const HELP: &str = "napstrd - headless Napstr music seeder
 
 Usage: napstrd [--check | --version | --help]
        napstrd pair [--read-only] [--qr-file PATH] [--json]
+       napstrd clear-finished-torrents [--json]
        napstrd devices [--json]
        napstrd revoke ENDPOINT_ID [--json]
 
@@ -50,6 +51,10 @@ Optional environment:
   NAPSTR_RELAYS         Comma-separated wss:// relay URLs
   NAPSTR_SCAN_INTERVAL  Rescan interval in seconds (10..86400; default 60)
   NAPSTR_TOR_PATH       Tor executable (default tor on PATH)
+  NAPSTR_TORRENTS_ENABLED     Enable trusted music torrents (default true)
+  NAPSTR_TORRENT_SEEDING      Seed retained finished torrents (default true)
+  NAPSTR_TORRENT_BYPASS_VPN   Allow the ordinary network route (default false)
+  NAPSTR_TORRENT_ENDPOINT     Search provider (default https://apibay.org/q.php)
 
 --check validates configuration and writable state without connecting.
 Run in the foreground or use the supplied systemd service. SIGINT/SIGTERM stop it.
@@ -190,6 +195,7 @@ async fn run(config: Config) -> Result<(), String> {
         config.music_dir.clone(),
         &config.data_dir,
         library.clone(),
+        &config.torrents,
     )?;
     let mobile = mobile::MobileService::new(
         library.clone(),
@@ -200,6 +206,11 @@ async fn run(config: Config) -> Result<(), String> {
     let control = control::ControlSocket::bind(&config.data_dir)?;
     let mut administration = JoinSet::new();
     administration.spawn(control.serve(mobile.clone()));
+    let torrents = downloads.torrents.service.clone();
+    administration.spawn(async move {
+        torrents.seed_library().await;
+        Err("Torrent seeding stopped".into())
+    });
     if !mobile.devices()?.is_empty() {
         mobile.start().await?;
     }

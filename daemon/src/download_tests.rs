@@ -15,6 +15,7 @@ fn fixture() -> (tempfile::TempDir, Arc<Downloads>, Job) {
         music,
         &data,
         Arc::new(RwLock::new(Library::new())),
+        &napstrd_torrents::Settings::load(|_| None).unwrap(),
     )
     .unwrap();
     let track = RemoteTrack {
@@ -180,8 +181,8 @@ async fn corrupted_downloads_are_removed_and_offers_are_bound_to_the_requested_s
     assert_eq!(fs::read_dir(&service.root).unwrap().count(), 0);
 }
 
-#[test]
-fn rejects_unsafe_destinations_and_recovers_queued_downloads() {
+#[tokio::test]
+async fn rejects_unsafe_destinations_and_recovers_queued_downloads() {
     let (_dir, service, job) = fixture();
     for name in ["..", "../outside", "/tmp/outside", "a/b", "a\\b", ""] {
         assert!(destination_dir(&service.root, Some(name)).is_err());
@@ -210,9 +211,10 @@ fn rejects_unsafe_destinations_and_recovers_queued_downloads() {
         service.root.clone(),
         service.state_path.parent().unwrap(),
         service.library.clone(),
+        &napstrd_torrents::Settings::load(|_| None).unwrap(),
     )
     .unwrap();
-    let restored = reloaded.transfers().unwrap();
+    let restored = reloaded.transfers().await.unwrap();
     assert_eq!(restored.len(), 1);
     assert_eq!(restored[0].status, "Queued");
     assert_ne!(
@@ -269,4 +271,84 @@ fn companion_requests_accept_all_known_seeders_and_select_three() {
     assert!(seeder_candidates(vec![]).is_err());
     assert_eq!(catalogue_query_token("The Song"), "song");
     assert_eq!(catalogue_query_token("the audio"), "napstr");
+}
+
+#[tokio::test]
+async fn torrents_recover_and_become_playable_after_library_indexing() {
+    let (_dir, service, job) = fixture();
+    let state = service.state_path.parent().unwrap();
+    let db = rusqlite::Connection::open(state.join("torrents.sqlite3")).unwrap();
+    let hash = "a".repeat(40);
+    let album = format!("btih:{hash}");
+    let request = uuid::Uuid::new_v4().to_string();
+    let stage = service.root.join(format!(".napstr-torrent-{request}"));
+    fs::create_dir(&stage).unwrap();
+    let song = service.root.join("track.wav");
+    fs::write(&song, test_wav()).unwrap();
+    db.execute("INSERT INTO network_downloads VALUES(?,?,'apibay','Album',48,12,'Finding torrent peers','Connecting… 3/13','','','')",
+        rusqlite::params![request,album]).unwrap();
+    let transfers = service.transfers().await.unwrap();
+    assert_eq!(transfers[0].speed, "Connecting… 3/13");
+
+    let settings = napstrd_torrents::Settings::load(|name| {
+        (name == "NAPSTR_TORRENTS_ENABLED").then(|| "false".into())
+    })
+    .unwrap();
+    let downloads = Downloads::new(
+        service.client.clone(),
+        service.tor.clone(),
+        service.root.clone(),
+        state,
+        service.library.clone(),
+        &settings,
+    )
+    .unwrap();
+    assert!(!stage.exists());
+    assert_eq!(downloads.transfers().await.unwrap()[0].status, "Queued");
+    assert!(!downloads
+        .torrents
+        .service
+        .run_next(&downloads)
+        .await
+        .unwrap());
+    assert!(downloads
+        .request(album.clone(), vec![], None)
+        .await
+        .unwrap_err()
+        .contains("disabled"));
+    db.execute(
+        "INSERT INTO files VALUES(?,?,48,?)",
+        rusqlite::params![
+            job.track.file_id,
+            song.to_string_lossy(),
+            song.metadata()
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as i64
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE network_downloads SET progress=100,status='Verified · Complete',destination=?",
+        [song.to_str().unwrap()],
+    )
+    .unwrap();
+    let indexing = &downloads.transfers().await.unwrap()[0];
+    assert_eq!(indexing.status, "Indexing");
+    assert!(indexing.progress < 100.0);
+    *downloads.library.write().await = crate::library::Scanner::default()
+        .scan(&service.root)
+        .unwrap();
+    let ready = &downloads.transfers().await.unwrap()[0];
+    assert_eq!(ready.file_id, album);
+    assert_eq!(
+        ready.completed_track.as_ref().unwrap().file_id,
+        job.track.file_id
+    );
+    assert_eq!(downloads.torrents.clear_finished().unwrap(), 1);
+    assert!(downloads.transfers().await.unwrap().is_empty());
+    assert!(song.exists());
 }

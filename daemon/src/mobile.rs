@@ -167,6 +167,18 @@ impl MobileService {
         self.revision.fetch_add(1, Ordering::SeqCst);
     }
 
+    pub async fn clear_finished_torrents(&self) -> Result<usize, String> {
+        let count = self
+            .downloads
+            .torrents
+            .clear_finished()
+            .map_err(|e| e.to_string())?;
+        if count > 0 {
+            self.downloads.torrents.service.refresh_seeds().await;
+        }
+        Ok(count)
+    }
+
     pub fn devices(&self) -> Result<Vec<Device>, String> {
         Ok(self
             .access
@@ -454,7 +466,17 @@ impl MobileService {
                         .iter()
                         .flat_map(|b| b.chapters.iter().map(|c| &c.file_id))
                         .collect();
-                    for remote in self.downloads.search(&query).await? {
+                    let (catalogue, torrents) = tokio::join!(
+                        self.downloads.search(&query),
+                        self.downloads.torrents.service.search(&query)
+                    );
+                    let torrents = torrents.unwrap_or_default();
+                    let remote = match catalogue {
+                        Err(_) if !torrents.is_empty() || !tracks.is_empty() => Vec::new(),
+                        result => result?,
+                    };
+                    tracks.extend(torrents.into_iter().map(RemoteTrack::from));
+                    for remote in remote {
                         if !chapter_ids.contains(&remote.file_id)
                             && !tracks.iter().any(|t| t.file_id == remote.file_id)
                         {
@@ -462,6 +484,18 @@ impl MobileService {
                         }
                     }
                 }
+                let seeder_count = |track: &RemoteTrack| {
+                    track
+                        .torrent_seeders
+                        .map_or(track.sources.len(), |count| count as usize)
+                };
+                tracks.sort_by(|left, right| {
+                    right
+                        .local
+                        .cmp(&left.local)
+                        .then_with(|| seeder_count(right).cmp(&seeder_count(left)))
+                        .then_with(|| left.filename.cmp(&right.filename))
+                });
                 tracks.truncate(MAX_PAGE_SIZE);
                 ServerResponse::Search { tracks }
             }
@@ -603,7 +637,7 @@ impl MobileService {
                     .await?,
             },
             ClientRequest::Transfers => ServerResponse::Transfers {
-                transfers: self.downloads.transfers()?,
+                transfers: self.downloads.transfers().await?,
             },
             ClientRequest::Pair { .. } => unreachable!(),
         };
@@ -697,7 +731,7 @@ pub(crate) fn matches_book(query: &str, book: &RemoteAudiobook) -> bool {
         .split_whitespace()
         .all(|word| text.contains(&word.to_lowercase()))
 }
-fn remote_track(file: &SharedFile) -> RemoteTrack {
+pub(super) fn remote_track(file: &SharedFile) -> RemoteTrack {
     RemoteTrack {
         file_id: file.file_id.clone(),
         filename: file.filename.clone(),

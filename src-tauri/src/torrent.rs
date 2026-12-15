@@ -1,4 +1,4 @@
-use crate::{audio, get_setting, hash_file, network, open_connection, supported_audio_path};
+use crate::{audio, download_files, get_setting, hash_file, open_connection, supported_audio_path};
 use anyhow::{anyhow, ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -13,22 +13,48 @@ use std::{
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+#[path = "torrent/model.rs"]
 mod model;
 use model::*;
-pub use model::{Hit, Track};
+pub use model::{endpoint, Hit, Track};
 #[cfg(test)]
+#[path = "torrent/engine.rs"]
 mod engine;
 #[cfg(test)]
 use crate::public_text::sanitise_public_text;
 #[cfg(test)]
 use engine::*;
+#[path = "torrent/seeding.rs"]
 mod seeding;
 #[cfg(test)]
+#[path = "torrent/storage.rs"]
 mod storage;
 #[cfg(test)]
+#[path = "torrent/tunnel_http.rs"]
 mod tunnel_http;
+#[path = "torrent/vpn.rs"]
 mod vpn;
+#[path = "torrent/worker.rs"]
 mod worker;
+
+impl From<Hit> for napstr_remote_protocol::RemoteTrack {
+    fn from(hit: Hit) -> Self {
+        Self {
+            file_id: hit.file_id,
+            filename: hit.name.clone(),
+            title: hit.name,
+            artist: hit.uploader,
+            album: String::new(),
+            format: "BitTorrent".into(),
+            mime: String::new(),
+            size: hit.size,
+            tags: String::new(),
+            local: false,
+            torrent_seeders: Some(hit.seeders),
+            sources: Vec::new(),
+        }
+    }
+}
 
 fn torrent_id(id: &str) -> Result<(&str, Option<usize>)> {
     let (album, index) = match id.split_once('/') {
@@ -71,6 +97,11 @@ pub fn set_enabled(db: &Connection, enabled: bool) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+pub trait DownloadHost: Send + Sync + 'static {
+    fn paused(&self) -> bool;
+    fn imported(self: &Arc<Self>, files: Vec<String>);
 }
 
 enum QueueState {
@@ -358,26 +389,14 @@ impl TorrentService {
     }
 
     // Claim the same two slots as Tor downloads, even when Nostr is offline.
-    pub async fn dispatch(self: Arc<Self>, network: Arc<network::NetworkService>) {
+    pub async fn dispatch(self: Arc<Self>, network: Arc<impl DownloadHost>) {
         loop {
-            match self.claim(network.transfers().is_paused()) {
+            match self.claim(network.paused()) {
                 Ok(QueueState::Claimed { request, file_id }) => {
                     let service = self.clone();
                     let network = network.clone();
                     tokio::spawn(async move {
-                        if let Err(error) = service.run(&request, &file_id, &network).await {
-                            if let Ok(db) = service.db() {
-                                let status = if error.is::<worker::RouteChanged>()
-                                    || service.interface().is_none()
-                                {
-                                    "Queued".into()
-                                } else {
-                                    format!("Failed: {error}")
-                                };
-                                let _ = db.execute("UPDATE network_downloads SET status=?,speed='—',progress=0 WHERE request_id=? AND status!='Cancelled'", params![status,request]);
-                            }
-                        }
-                        service.wake.notify_one();
+                        service.process(&request, &file_id, &network).await;
                     });
                 }
                 Ok(QueueState::Empty) => self.wake.notified().await,
@@ -396,6 +415,30 @@ impl TorrentService {
         }
     }
 
+    // The daemon also schedules Tor jobs in these worker slots.
+    pub async fn run_next(&self, network: &Arc<impl DownloadHost>) -> Result<bool> {
+        if let QueueState::Claimed { request, file_id } = self.claim(network.paused())? {
+            self.process(&request, &file_id, network).await;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    async fn process(&self, request: &str, file_id: &str, network: &Arc<impl DownloadHost>) {
+        if let Err(error) = self.run(request, file_id, network).await {
+            if let Ok(db) = self.db() {
+                let status = if error.is::<worker::RouteChanged>() || self.interface().is_none() {
+                    "Queued".into()
+                } else {
+                    format!("Failed: {error}")
+                };
+                let _ = db.execute("UPDATE network_downloads SET status=?,speed='—',progress=0 WHERE request_id=? AND status!='Cancelled'", params![status,request]);
+            }
+        }
+        self.wake.notify_one();
+    }
+
     fn claim(&self, paused: bool) -> Result<QueueState> {
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -412,8 +455,8 @@ impl TorrentService {
         };
         if paused
             || self.interface().is_none()
-            || network::active_download_count(&tx).map_err(anyhow::Error::msg)?
-                >= network::MAX_ACTIVE_DOWNLOADS
+            || download_files::active_download_count(&tx).map_err(anyhow::Error::msg)?
+                >= download_files::MAX_ACTIVE_DOWNLOADS
         {
             return Ok(QueueState::Waiting);
         }
@@ -429,12 +472,7 @@ impl TorrentService {
         Ok(self.db()?.query_row("SELECT EXISTS(SELECT 1 FROM network_downloads WHERE request_id=? AND status!='Cancelled')", [request], |r| r.get(0))?)
     }
 
-    async fn run(
-        &self,
-        request: &str,
-        id: &str,
-        network: &Arc<network::NetworkService>,
-    ) -> Result<()> {
+    async fn run(&self, request: &str, id: &str, network: &Arc<impl DownloadHost>) -> Result<()> {
         let (hash, index) = torrent_id(id)?;
         let folder =
             PathBuf::from(get_setting(&self.db()?, "shared_folder").map_err(anyhow::Error::msg)?)
@@ -460,7 +498,7 @@ impl TorrentService {
             Ok(())
         }, || {
             ensure!(self.active(request)?, "Cancelled");
-            Ok(network.transfers().is_paused())
+            Ok(network.paused())
         }).await?;
         let files = manifest
             .tracks
@@ -476,7 +514,7 @@ impl TorrentService {
         })
         .await??;
         self.seed_changed.notify_one();
-        network.queue_catalogue_files(ids);
+        network.imported(ids);
         Ok(())
     }
 }
@@ -533,27 +571,30 @@ fn import_music(
                 )?,
                 "This music file is blocked"
             );
-            let existing: Option<String> = tx
-                .query_row("SELECT path FROM files WHERE file_id=?", [&id], |r| {
-                    r.get(0)
-                })
+            let existing = tx
+                .query_row(
+                    "SELECT path,modified_ns FROM files WHERE file_id=?",
+                    [&id],
+                    |r| Ok((PathBuf::from(r.get::<_, String>(0)?), r.get::<_, i64>(1)?)),
+                )
                 .optional()?;
-            let destination =
-                if let Some(existing) = existing.map(PathBuf::from).filter(|p| p.is_file()) {
-                    existing
-                } else {
-                    let filename = manifest.layout[index]
-                        .path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .context("Invalid music filename")?;
-                    let dest = crate::unique_destination(folder, filename);
-                    fs::hard_link(&path, &dest)?;
-                    links.push(dest.clone());
-                    crate::upsert_verified_file(&tx, folder, &dest, &id, size, audio)
-                        .map_err(anyhow::Error::msg)?;
-                    dest
-                };
+            let destination = if let Some((existing, _)) = existing.filter(|(path, modified)| {
+                download_files::current_library_file(folder, path, size, *modified)
+            }) {
+                existing
+            } else {
+                let filename = manifest.layout[index]
+                    .path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .context("Invalid music filename")?;
+                let dest = crate::unique_destination(folder, filename);
+                fs::hard_link(&path, &dest)?;
+                links.push(dest.clone());
+                crate::upsert_verified_file(&tx, folder, &dest, &id, size, audio)
+                    .map_err(anyhow::Error::msg)?;
+                dest
+            };
             tx.execute(
                 "INSERT OR REPLACE INTO torrent_tracks(hash,idx,file_id) VALUES(?,?,?)",
                 params![manifest.hash, index, id],

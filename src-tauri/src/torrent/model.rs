@@ -177,8 +177,8 @@ pub(super) fn validate(hash: &str, m: &Manifest) -> Result<()> {
     Ok(())
 }
 
-pub fn endpoint(value: &str) -> Result<reqwest::Url, String> {
-    let url = reqwest::Url::parse(value.trim()).map_err(|_| "Enter a complete torrent API URL")?;
+pub fn endpoint(value: &str) -> Result<url::Url, String> {
+    let url = url::Url::parse(value.trim()).map_err(|_| "Enter a complete torrent API URL")?;
     if value.len() > 2048
         || !matches!(url.scheme(), "https" | "http")
         || !url.has_host()

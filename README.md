@@ -8,7 +8,7 @@ https://napstr.net
 
 The cross-platform Napstrfy phone companion lives in [`android/`](android/README.md).
 
-For an always-on Linux VPS seeder, see the separate [Napstr daemon](daemon/README.md).
+For an always-on Linux VPS that serves your library and manages Tor and VPN-bound torrent downloads from a paired Napstrfy, see the [Napstr daemon setup guide](daemon/README.md).
 Release builds include standalone x86_64 and ARM64 daemon archives.
 
 ## Build your own Napstr!

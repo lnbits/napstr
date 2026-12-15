@@ -88,18 +88,20 @@ impl Scanner {
         }
         let mut cache = HashMap::new();
         let mut library = Library::new();
-        for entry in WalkDir::new(root).follow_links(false).sort_by_file_name() {
+        for entry in WalkDir::new(root)
+            .follow_links(false)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|entry| {
+                entry.depth() == 0 || !napstrd_torrents::torrent::staging_name(entry.file_name())
+            })
+        {
             let entry = entry.map_err(|e| format!("music scan failed: {e}"))?;
             if !entry.file_type().is_file() {
                 continue;
             }
             let path = entry.path();
-            let extension = path
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if !matches!(extension.as_str(), "mp3" | "flac" | "wav" | "ogg" | "opus") {
+            if !crate::public_text::supported_audio_path(path) {
                 continue;
             }
             checked_path(root, path)?;
@@ -192,6 +194,9 @@ mod tests {
         fs::create_dir(root.join("album")).unwrap();
         let song = root.join("album/song.wav");
         fs::write(&song, test_wav()).unwrap();
+        let stage = root.join(format!(".napstr-torrent-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join("unfinished.wav"), test_wav()).unwrap();
         fs::write(root.join("fake.mp3"), b"not audio").unwrap();
         fs::write(root.join("secret.txt"), b"private").unwrap();
         #[cfg(unix)]

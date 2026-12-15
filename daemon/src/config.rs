@@ -3,6 +3,7 @@ use std::{env, path::PathBuf, time::Duration};
 
 pub struct Config {
     pub keys: Keys,
+    pub torrents: napstrd_torrents::Settings,
     pub music_dir: PathBuf,
     pub data_dir: PathBuf,
     pub relays: Vec<String>,
@@ -54,6 +55,7 @@ impl Config {
         }
         Ok(Self {
             keys: Keys::new(secret),
+            torrents: napstrd_torrents::Settings::load(get)?,
             music_dir,
             data_dir,
             relays,
@@ -90,6 +92,8 @@ mod tests {
             ("NAPSTR_RELAYS", "https://example.com"),
             ("NAPSTR_SCAN_INTERVAL", "0"),
             ("NAPSTR_MUSIC_DIR", "relative"),
+            ("NAPSTR_TORRENT_ENDPOINT", "file:///etc/passwd"),
+            ("NAPSTR_TORRENT_BYPASS_VPN", "sometimes"),
         ] {
             assert!(Config::load(|key| if key == name {
                 Some(value.into())

@@ -46,6 +46,7 @@ struct Pending {
 }
 
 pub struct Downloads {
+    pub torrents: napstrd_torrents::Torrents,
     client: Client,
     tor: Arc<TorManager>,
     root: PathBuf,
@@ -65,6 +66,7 @@ impl Downloads {
         root: PathBuf,
         data: &Path,
         library: Arc<RwLock<Library>>,
+        settings: &napstrd_torrents::Settings,
     ) -> Result<Arc<Self>, String> {
         let state_path = data.join("downloads.json");
         let mut jobs: BTreeMap<String, Job> = match fs::read(&state_path) {
@@ -82,6 +84,8 @@ impl Downloads {
             }
         }
         Ok(Arc::new(Self {
+            torrents: napstrd_torrents::Torrents::open(data, &root, settings)
+                .map_err(|e| e.to_string())?,
             client,
             tor,
             root,
@@ -108,23 +112,29 @@ impl Downloads {
         Ok(())
     }
 
-    pub fn transfers(&self) -> Result<Vec<RemoteTransfer>, String> {
-        Ok(self
-            .jobs
-            .lock()
-            .map_err(|_| "Download queue lock failed")?
-            .values()
-            .map(|job| RemoteTransfer {
-                completed_track: None,
-                id: job.id.clone(),
-                file_id: job.track.file_id.clone(),
-                filename: job.track.filename.clone(),
-                size: job.track.size,
-                progress: job.progress,
-                status: job.status.clone(),
-                speed: String::new(),
-            })
-            .collect())
+    pub async fn transfers(&self) -> Result<Vec<RemoteTransfer>, String> {
+        let library = self.library.read().await;
+        let mut transfers = self
+            .torrents
+            .transfers(|id| library.get(id).map(crate::mobile::remote_track))
+            .map_err(|e| e.to_string())?;
+        transfers.extend(
+            self.jobs
+                .lock()
+                .map_err(|_| "Download queue lock failed")?
+                .values()
+                .map(|job| RemoteTransfer {
+                    completed_track: None,
+                    id: job.id.clone(),
+                    file_id: job.track.file_id.clone(),
+                    filename: job.track.filename.clone(),
+                    size: job.track.size,
+                    progress: job.progress,
+                    status: job.status.clone(),
+                    speed: String::new(),
+                }),
+        );
+        Ok(transfers)
     }
 
     pub async fn request(
@@ -133,6 +143,14 @@ impl Downloads {
         sources: Vec<String>,
         destination: Option<String>,
     ) -> Result<String, String> {
+        if file_id.starts_with("btih:") {
+            if destination.is_some() {
+                return Err("Torrent music downloads use the music folder".into());
+            }
+            let id = self.torrents.enqueue(&file_id).map_err(|e| e.to_string())?;
+            self.changed.notify_one();
+            return Ok(id);
+        }
         if !valid_id(&file_id) {
             return Err("Invalid file ID".into());
         }
@@ -272,7 +290,7 @@ impl Downloads {
             .map_err(|e| e.to_string())?
     }
 
-    async fn worker(&self) -> Result<(), String> {
+    async fn worker(self: Arc<Self>) -> Result<(), String> {
         loop {
             let notified = self.changed.notified();
             let next = {
@@ -288,7 +306,17 @@ impl Downloads {
                 })
             };
             let Some(job) = next else {
-                notified.await;
+                if self
+                    .torrents
+                    .service
+                    .run_next(&self)
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    continue;
+                }
+                // A queued torrent may become eligible when the VPN connects.
+                tokio::select! { _ = notified => {}, _ = tokio::time::sleep(Duration::from_secs(2)) => {} }
                 continue;
             };
             let result = if self.library.read().await.contains_key(&job.track.file_id) {
@@ -816,3 +844,12 @@ fn persist_audio(
 mod tests;
 
 include!("remote_book.rs");
+
+impl napstrd_torrents::torrent::DownloadHost for Downloads {
+    fn paused(&self) -> bool {
+        !self.torrents.enabled
+    }
+    fn imported(self: &Arc<Self>, _files: Vec<String>) {
+        self.rescan.notify_one();
+    }
+}

@@ -514,22 +514,7 @@ impl MobileService {
                     };
                     (remote, torrents)
                 };
-                for hit in torrents {
-                    tracks.push(RemoteTrack {
-                        file_id: hit.file_id,
-                        filename: hit.name.clone(),
-                        title: hit.name,
-                        artist: hit.uploader,
-                        album: String::new(),
-                        format: "BitTorrent".into(),
-                        mime: String::new(),
-                        size: hit.size,
-                        tags: String::new(),
-                        local: false,
-                        torrent_seeders: Some(hit.seeders),
-                        sources: Vec::new(),
-                    });
-                }
+                tracks.extend(torrents.into_iter().map(RemoteTrack::from));
                 for result in remote {
                     if audiobook_chapter_ids.contains(&result.file_id)
                         || tracks.iter().any(|track| track.file_id == result.file_id)

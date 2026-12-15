@@ -16,15 +16,21 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <cstdio>
+#include <system_error>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
 namespace {
-void require(bool ok) {
-    if (!ok)
-        throw std::runtime_error("Windows worker isolation failed");
+void check_status(DWORD status, char const *operation) {
+    if (status != ERROR_SUCCESS)
+        throw std::system_error(int(status), std::system_category(), operation);
 }
+// Keep the failed operation in stderr even when there is no GUI or debugger.
+#define require(condition) do { if (!(condition)) throw std::runtime_error(#condition); } while (false)
+#define check_win32(call) \
+    do { if (!(call)) throw std::system_error(int(GetLastError()), std::system_category(), #call); } while (false)
 struct Handle {
     HANDLE h = nullptr;
     ~Handle() {
@@ -51,18 +57,18 @@ struct Attributes {
         InitializeProcThreadAttributeList(nullptr, count, 0, &size);
         buffer.resize(size);
         list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buffer.data());
-        require(InitializeProcThreadAttributeList(list, count, 0, &size));
+        check_win32(InitializeProcThreadAttributeList(list, count, 0, &size));
     }
     ~Attributes() { DeleteProcThreadAttributeList(list); }
     void set(DWORD_PTR attribute, void *value, SIZE_T size) {
-        require(UpdateProcThreadAttribute(list, 0, attribute, value, size, nullptr, nullptr));
+        check_win32(UpdateProcThreadAttribute(list, 0, attribute, value, size, nullptr, nullptr));
     }
 };
 void grant(std::wstring const &path, PSID sid, DWORD access, DWORD inherit) {
     PACL old_acl = nullptr;
     PSECURITY_DESCRIPTOR descriptor = nullptr;
-    require(GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
-                                  nullptr, &old_acl, nullptr, &descriptor) == ERROR_SUCCESS);
+    check_status(GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
+                                  nullptr, &old_acl, nullptr, &descriptor), "Read staging ACL");
     Local old{descriptor};
     EXPLICIT_ACCESSW ea{};
     ea.grfAccessPermissions = access;
@@ -71,11 +77,11 @@ void grant(std::wstring const &path, PSID sid, DWORD access, DWORD inherit) {
     ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
     ea.Trustee.ptstrName = reinterpret_cast<LPWSTR>(sid);
     PACL acl = nullptr;
-    require(SetEntriesInAclW(1, &ea, old_acl, &acl) == ERROR_SUCCESS);
+    check_status(SetEntriesInAclW(1, &ea, old_acl, &acl), "Build staging ACL");
     Local owned{acl};
-    require(SetNamedSecurityInfoW(const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
+    check_status(SetNamedSecurityInfoW(const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
                                   DACL_SECURITY_INFORMATION, nullptr, nullptr, acl,
-                                  nullptr) == ERROR_SUCCESS);
+                                  nullptr), "Grant staging access");
 }
 std::wstring guid_text(GUID const &guid) {
     wchar_t buf[40]{};
@@ -158,17 +164,40 @@ extern "C" bool rb_confined() noexcept {
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token.h))
         return false;
     DWORD value = 0, size = 0;
-    return GetTokenInformation(token.h, TokenIsLessPrivilegedAppContainer, &value, sizeof(value),
-                               &size) &&
-           value != 0;
+    if (!GetTokenInformation(token.h, TokenIsAppContainer, &value, sizeof(value), &size) || !value)
+        return false;
+    if (GetTokenInformation(token.h, TokenIsLessPrivilegedAppContainer, &value, sizeof(value), &size))
+        return value != 0;
+    if (GetLastError() != ERROR_INVALID_PARAMETER)
+        return false;
+
+    // Some Windows versions reject the LPAC information class. Check the effective
+    // DACL rights: a restricted package gets bit 2 and must not get bit 1 via AC.
+    Handle source, impersonation;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &source.h) ||
+        !DuplicateToken(source.h, SecurityIdentification, &impersonation.h))
+        return false;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"O:SYG:SYD:(A;;0x3;;;WD)(A;;0x1;;;AC)(A;;0x2;;;S-1-15-2-2)",
+            SDDL_REVISION_1, &sd, nullptr))
+        return false;
+    Local descriptor{sd};
+    GENERIC_MAPPING mapping{1, 2, 0, 3};
+    PRIVILEGE_SET privileges{};
+    DWORD bytes = sizeof(privileges), granted = 0;
+    BOOL allowed = FALSE;
+    return AccessCheck(sd, impersonation.h, MAXIMUM_ALLOWED, &mapping, &privileges, &bytes,
+                       &granted, &allowed) && allowed && (granted & 3) == 2;
 }
 extern "C" int rb_launch(bool writable, bool check) noexcept {
     try {
         GUID unique{};
-        require(SUCCEEDED(CoCreateGuid(&unique)));
+        check_status(CoCreateGuid(&unique), "Create job GUID");
         std::wstring name = L"Napstr.Torrent." + guid_text(unique).substr(1, 36);
         Sid sid;
-        require(SUCCEEDED(DeriveAppContainerSidFromAppContainerName(name.c_str(), &sid.p)));
+        check_status(DeriveAppContainerSidFromAppContainerName(name.c_str(), &sid.p),
+                     "Derive job AppContainer SID");
         auto stage = std::filesystem::current_path();
         // Apply ACLs only to a dedicated job directory created by the host.
         require(stage.filename().wstring().rfind(L".napstr-torrent-", 0) == 0);
@@ -185,7 +214,7 @@ extern "C" int rb_launch(bool writable, bool check) noexcept {
         auto image = stage / L"napstr-confined.exe";
         std::vector<wchar_t> source(32768);
         require(GetModuleFileNameW(nullptr, source.data(), DWORD(source.size())) > 0);
-        require(CopyFileW(source.data(), image.c_str(), TRUE));
+        check_win32(CopyFileW(source.data(), image.c_str(), TRUE));
         auto access = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
         if (writable)
             access |= FILE_GENERIC_WRITE | DELETE;
@@ -198,22 +227,23 @@ extern "C" int rb_launch(bool writable, bool check) noexcept {
                   NO_INHERITANCE);
         if (writable) {
             PSECURITY_DESCRIPTOR sd = nullptr;
-            require(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            check_win32(ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 L"S:(ML;OICI;NW;;;LW)", SDDL_REVISION_1, &sd, nullptr));
             Local label{sd};
             BOOL present, def;
             PACL sacl = nullptr;
-            require(GetSecurityDescriptorSacl(sd, &present, &sacl, &def) && present);
+            check_win32(GetSecurityDescriptorSacl(sd, &present, &sacl, &def));
+            require(present && sacl != nullptr);
             auto path = stage.wstring();
-            require(SetNamedSecurityInfoW(path.data(), SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION,
-                                          nullptr, nullptr, nullptr, sacl) == ERROR_SUCCESS);
+            check_status(SetNamedSecurityInfoW(path.data(), SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION,
+                                          nullptr, nullptr, nullptr, sacl), "Set staging integrity level");
         }
         std::array<BYTE, SECURITY_MAX_SID_SIZE> internet{}, lan{};
         DWORD len = DWORD(internet.size());
-        require(CreateWellKnownSid(WinCapabilityInternetClientServerSid, nullptr, internet.data(),
+        check_win32(CreateWellKnownSid(WinCapabilityInternetClientServerSid, nullptr, internet.data(),
                                    &len));
         len = DWORD(lan.size());
-        require(CreateWellKnownSid(WinCapabilityPrivateNetworkClientServerSid, nullptr, lan.data(),
+        check_win32(CreateWellKnownSid(WinCapabilityPrivateNetworkClientServerSid, nullptr, lan.data(),
                                    &len));
         SID_AND_ATTRIBUTES caps[] = {{internet.data(), SE_GROUP_ENABLED},
                                      {lan.data(), SE_GROUP_ENABLED}};
@@ -225,7 +255,7 @@ extern "C" int rb_launch(bool writable, bool check) noexcept {
         HANDLE pipes[] = {GetStdHandle(STD_INPUT_HANDLE), GetStdHandle(STD_OUTPUT_HANDLE),
                           GetStdHandle(STD_ERROR_HANDLE)};
         for (HANDLE h : pipes)
-            require(SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT));
+            check_win32(SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT));
         attrs.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, pipes, sizeof(pipes));
         STARTUPINFOEXW si{};
         si.StartupInfo.cb = sizeof(si);
@@ -235,30 +265,40 @@ extern "C" int rb_launch(bool writable, bool check) noexcept {
         si.StartupInfo.hStdOutput = pipes[1];
         si.StartupInfo.hStdError = pipes[2];
         Handle job{CreateJobObjectW(nullptr, nullptr)};
-        require(job.h != nullptr);
+        check_win32(job.h != nullptr);
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
         limits.BasicLimitInformation.LimitFlags =
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
         limits.BasicLimitInformation.ActiveProcessLimit = 1;
-        require(SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &limits,
+        check_win32(SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &limits,
                                         sizeof(limits)));
         std::wstring cmd = L"\"" + image.wstring() + L"\" --confined";
         if (check)
             cmd += L" --check-sandbox";
         PROCESS_INFORMATION pi{};
-        require(CreateProcessW(image.c_str(), cmd.data(), nullptr, nullptr, TRUE,
+        check_win32(CreateProcessW(image.c_str(), cmd.data(), nullptr, nullptr, TRUE,
                                EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW,
                                nullptr, stage.c_str(), &si.StartupInfo, &pi));
         Handle process{pi.hProcess}, thread{pi.hThread};
         if (!AssignProcessToJobObject(job.h, process.h)) {
+            auto error = GetLastError();
             TerminateProcess(process.h, 1);
-            return 1;
+            throw std::system_error(int(error), std::system_category(), "Assign worker to job");
         }
         require(ResumeThread(thread.h) != DWORD(-1));
         require(WaitForSingleObject(process.h, INFINITE) == WAIT_OBJECT_0);
         DWORD result = 1;
-        require(GetExitCodeProcess(process.h, &result));
+        check_win32(GetExitCodeProcess(process.h, &result));
+        if (result)
+            std::fprintf(stderr, "Confined worker exited with status 0x%08lx\n", result);
         return int(result);
+    } catch (std::system_error const &e) {
+        std::fprintf(stderr, "Windows torrent sandbox (0x%08x): %s\n",
+                     static_cast<unsigned>(e.code().value()), e.what());
+        return 1;
+    } catch (std::exception const &e) {
+        std::fprintf(stderr, "Windows torrent sandbox: %s\n", e.what());
+        return 1;
     } catch (...) {
         return 1;
     }

@@ -407,6 +407,11 @@ async function verifyImage(runner, session, output, product, expectedArch, team)
   if (product.name === 'Napstr') {
     // No DYLD overrides: this exercises the exact hardened runtime users get.
     await runner.run('Smoke-test bundled Tor from final DMG', join(app, 'Contents/Resources/resources/tor/macos/tor/tor'), ['--version']);
+    const stage = await mkdtemp(join(session.state.directory, '.napstr-torrent-'));
+    await runner.run('Smoke-test bundled torrent worker from final DMG', join(app, 'Contents/MacOS/napstr-torrent-worker'), ['--check-sandbox'], { cwd: stage });
+    for (const license of await readdir(join(product.directory, 'src-tauri/resources/licenses'))) {
+      await access(join(app, 'Contents/Resources/resources/licenses', license), constants.R_OK);
+    }
   }
 }
 
@@ -513,7 +518,7 @@ export async function main(args = process.argv.slice(2)) {
       if (product.name === 'Napstr') await runner.run('Prepare pinned Tor bundle', process.execPath, [join(root, 'scripts/prepare-tor-bundle.mjs')], { timeout: 600_000 });
       const override = { version, bundle: { macOS: { signingIdentity: null, hardenedRuntime: options.signed } } };
       // Other platforms may also have local Tor resources; never ship them on Mac.
-      if (product.name === 'Napstr') override.bundle.resources = ['resources/tor/macos/**/*'];
+      if (product.name === 'Napstr') override.bundle.resources = ['resources/tor/macos/**/*', 'resources/licenses/*'];
       await runner.run('Build Tauri application', process.execPath, [tauri, 'build', '--ci', '--no-sign', '--target', target, '--bundles', 'app', '--config', JSON.stringify(override), '--', '--locked'], {
         cwd: product.directory, env: { CARGO_TARGET_DIR: targetDir }, timeout: 7_200_000
       });

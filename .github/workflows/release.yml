@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Release tag to create (v0.1.0 or v0.1.5-rc1); leave empty for macOS test installers
+        description: Release tag to create (v0.1.0 or v0.1.5-rc1); leave empty for Windows sandbox tests and macOS test installers
         required: false
         type: string
   push:
@@ -14,6 +14,10 @@ on:
 
 permissions:
   contents: read
+
+env:
+  # The confined Windows executable must carry its C++ runtime in both tests and installers.
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
 
 jobs:
   build:
@@ -47,10 +51,6 @@ jobs:
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v7
-      - name: Embed the Windows C++ runtime
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: '"CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-C target-feature=+crt-static" >> $env:GITHUB_ENV'
       - name: Validate release tag
         shell: bash
         run: |
@@ -104,7 +104,7 @@ jobs:
       - name: Verify interface
         run: npm run check
       - name: Test native core
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
       - name: Test macOS release helper
         if: runner.os == 'macOS'
         run: node --test tests/macos-release.test.mjs
@@ -141,7 +141,7 @@ jobs:
           if ($result.ExitCode -ne 0) { throw "NSIS exited with $($result.ExitCode)" }
           $env:NAPSTR_TEST_WORKER = Join-Path $install 'napstr-torrent-worker.exe'
           $env:NAPSTR_TEST_STAGE = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ".napstr-torrent-$([guid]::NewGuid())")).FullName
-          node -e "const r = require('node:child_process').spawnSync(process.env.NAPSTR_TEST_WORKER, ['--sandbox-job', '--check-sandbox'], {cwd: process.env.NAPSTR_TEST_STAGE, timeout: 30000}); if (r.status !== 0) throw Error(r.error || 'Installed AppContainer worker failed')"
+          node -e "const r = require('node:child_process').spawnSync(process.env.NAPSTR_TEST_WORKER, ['--sandbox-job', '--check-sandbox'], {cwd: process.env.NAPSTR_TEST_STAGE, timeout: 30000, encoding: 'utf8'}); if (r.status !== 0) throw Error(r.error || ('Installed AppContainer worker failed (' + r.status + '): ' + r.stderr))"
       - name: Repair and smoke-test Linux AppImage
         if: matrix.platform == 'ubuntu-22.04'
         shell: bash
@@ -155,6 +155,15 @@ jobs:
           fi
 
           bash scripts/postprocess-appimage.sh "$appimage"
+
+          # Exercise the shipped binaries as an ordinary user with an empty job directory.
+          appimage="$(realpath "$appimage")"
+          stage="$(mktemp -d "$RUNNER_TEMP/.napstr-torrent-XXXXXX")"
+          deb_root="$RUNNER_TEMP/napstr-deb"
+          dpkg-deb -x src-tauri/target/release/bundle/deb/*.deb "$deb_root"
+          (cd "$stage" && "$deb_root/usr/bin/napstr-torrent-worker" --check-sandbox)
+          (cd "$RUNNER_TEMP" && "$appimage" --appimage-extract usr/bin/napstr-torrent-worker >/dev/null)
+          (cd "$stage" && "$RUNNER_TEMP/squashfs-root/usr/bin/napstr-torrent-worker" --check-sandbox)
 
           smoke_log="$RUNNER_TEMP/napstr-appimage-smoke.log"
           set +e
@@ -208,6 +217,19 @@ jobs:
             gh "${create_args[@]}" || gh release view "$RELEASE_TAG" >/dev/null
           fi
           gh release upload "$RELEASE_TAG" "$artifacts"/*.dmg "$artifacts"/*.dmg.sha256 --clobber
+
+  windows_torrent_test:
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.release_tag == '')
+    name: Test Windows torrent sandbox
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Check the worker can write its track and cannot read an adjacent key
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --test torrent_sandbox
 
   macos_test:
     if: >-

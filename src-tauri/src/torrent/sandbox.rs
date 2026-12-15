@@ -125,6 +125,10 @@ pub(super) fn enter(folder: &Path, read_files: &[PathBuf], writable: bool) -> Re
     ] {
         calls.insert(nr, vec![]);
     }
+    // musl uses open directly on x86_64. Landlock checks the same path and
+    // access rights as it does for openat.
+    #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+    calls.insert(SYS_open, vec![]);
     #[cfg(target_arch = "x86_64")]
     for nr in [
         SYS_rename,

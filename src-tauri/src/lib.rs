@@ -5,19 +5,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, File},
-    io::{BufReader, Read, Seek},
+    fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::UNIX_EPOCH,
 };
 use tauri::{Emitter, Manager, State};
 use walkdir::WalkDir;
 
 mod audio;
+mod download_files;
 mod mobile;
 mod network;
 mod player;
@@ -27,7 +27,7 @@ mod tor;
 mod torrent;
 mod transfer;
 
-const HASH_BUFFER_SIZE: usize = 256 * 1024;
+use download_files::{hash_file, modified_ns, open_connection, unique_destination};
 const MAX_INDEX_ERRORS: usize = 100;
 const INDEX_PROGRESS_INTERVAL: usize = 25;
 const INDEX_COMMIT_BATCH_SIZE: usize = 50;
@@ -161,14 +161,6 @@ fn open_db(state: &State<'_, AppState>) -> Result<Connection, String> {
         .map_err(|_| "database lock poisoned")?
         .clone();
     open_connection(&path)
-}
-
-fn open_connection(path: &Path) -> Result<Connection, String> {
-    let connection = Connection::open(path).map_err(|error| error.to_string())?;
-    connection
-        .busy_timeout(std::time::Duration::from_secs(15))
-        .map_err(|error| error.to_string())?;
-    Ok(connection)
 }
 
 fn initialise_database(path: &Path, app_data: &Path) -> Result<(), String> {
@@ -848,46 +840,6 @@ fn ensure_column(
             .map_err(|error| error.to_string())?;
     }
     Ok(())
-}
-
-fn hash_open_file(file: &File) -> Result<(String, u64), String> {
-    let size = file.metadata().map_err(|error| error.to_string())?.len();
-    let mut reader = BufReader::new(file.try_clone().map_err(|error| error.to_string())?);
-    reader
-        .seek(std::io::SeekFrom::Start(0))
-        .map_err(|error| error.to_string())?;
-    let mut full_hasher = Sha256::new();
-    let mut buffer = vec![0u8; HASH_BUFFER_SIZE];
-    loop {
-        let count = reader
-            .read(&mut buffer)
-            .map_err(|error| error.to_string())?;
-        if count == 0 {
-            break;
-        }
-        full_hasher.update(&buffer[..count]);
-    }
-    Ok((hex::encode(full_hasher.finalize()), size))
-}
-
-fn hash_file(path: &Path) -> Result<(String, u64), String> {
-    let file = File::open(path).map_err(|error| error.to_string())?;
-    hash_open_file(&file)
-}
-
-fn modified_ns(metadata: &fs::Metadata) -> i64 {
-    metadata
-        .modified()
-        .ok()
-        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| {
-            duration
-                .as_secs()
-                .saturating_mul(1_000_000_000)
-                .saturating_add(u64::from(duration.subsec_nanos()))
-                .min(i64::MAX as u64) as i64
-        })
-        .unwrap_or(0)
 }
 
 pub(crate) fn upsert_verified_file(
@@ -1590,35 +1542,6 @@ async fn save_settings(
         state.network.restart().await?;
     }
     Ok(snapshot)
-}
-
-fn unique_destination(folder: &Path, filename: &str) -> PathBuf {
-    let filename = Path::new(filename)
-        .file_name()
-        .and_then(|value| value.to_str())
-        .filter(|value| !value.is_empty() && *value != "." && *value != "..")
-        .unwrap_or("download.bin");
-    let candidate = folder.join(filename);
-    if !candidate.exists() {
-        return candidate;
-    }
-    let path = Path::new(filename);
-    let stem = path
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .unwrap_or("download");
-    let extension = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(|value| format!(".{value}"))
-        .unwrap_or_default();
-    for suffix in 1..10000 {
-        let next = folder.join(format!("{stem} ({suffix}){extension}"));
-        if !next.exists() {
-            return next;
-        }
-    }
-    folder.join(format!("{stem}-{}{}", Utc::now().timestamp(), extension))
 }
 
 #[tauri::command]

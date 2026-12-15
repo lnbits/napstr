@@ -41,3 +41,11 @@ if(WIN32)
   target_compile_definitions(napstr_rasterbar PRIVATE _WIN32_WINNT=0x0A00 UNICODE _UNICODE)
 endif()
 target_compile_features(napstr_rasterbar PRIVATE cxx_std_17)
+
+# rustc needs the archive on its native library search path when building the
+# static Linux worker. Use the C++ runtime belonging to the target compiler.
+if(NAPSTR_STATIC_CXX)
+  execute_process(COMMAND "${CMAKE_CXX_COMPILER}" -print-file-name=libstdc++.a
+    OUTPUT_VARIABLE stdcpp OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+  install(FILES "${stdcpp}" DESTINATION lib)
+endif()
